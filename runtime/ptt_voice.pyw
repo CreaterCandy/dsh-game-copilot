@@ -470,6 +470,20 @@ recorder = Recorder()
 _asr_model = None
 _busy = False
 
+# ---- 提示音串行播放（2026-12-02）----
+# winsound 全局只有一个播放通道：SND_ASYNC 下，后一次 PlaySound 会掐断前一次。
+# 旧实现按下就 play_cue("start")，紧接着 recorder.start() 的失败分支又立刻
+# play_cue("stop")，两个音在几十毫秒内互相打断，听起来就是"第一声卡一半"；
+# 连续按键时前一个音被后一个顶掉，表现为"按下没反馈、只有松手有反馈"。
+# 改成入队 + 专用线程逐个同步播完：调用方零阻塞，每个提示音都完整。
+import queue as _cue_queue_mod
+
+_CUE_Q = _cue_queue_mod.Queue()
+_CUE_THREAD = None
+# 麦克风启动失败后，本次按住不再每 40ms 重试（否则 start/stop 音疯狂互掐）。
+# 必须等按键松开才解除抑制。
+_ptt_blocked_until_release = False
+
 
 def _pick_asr_device():
     """按 config 选 ASR 设备：auto=有 N 卡用 cuda 否则 cpu；失败自动降级 cpu。"""
@@ -562,9 +576,29 @@ def play_cue(kind: str) -> None:
             break
     if not path:
         return
+    global _CUE_THREAD
+    if _CUE_THREAD is None:
+        def _cue_worker():
+            import winsound
+            while True:
+                wav = _CUE_Q.get()
+                try:
+                    # 同步播完再取下一个：winsound 同时只能响一个，绝不能让它互相掐断
+                    winsound.PlaySound(wav, winsound.SND_FILENAME)
+                except Exception:
+                    pass
+
+        _CUE_THREAD = threading.Thread(target=_cue_worker, daemon=True, name="cue-player")
+        _CUE_THREAD.start()
+    # 队列积压时只保留最近 3 个，避免连按后提示音滞后一大串
+    while _CUE_Q.qsize() >= 3:
+        try:
+            _CUE_Q.get_nowait()
+        except Exception:
+            break
+    _CUE_Q.put(path)
     try:
-        import winsound
-        winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+        log_event("cue_play", kind=kind, wav=os.path.basename(path))
     except Exception:
         pass
 
@@ -804,15 +838,20 @@ def toggle_overlay_visible() -> bool:
 
 def pump_ptt(ptt_active: bool, ptt_pressed_at: float) -> tuple[bool, float]:
     """检查一次 PTT 按键状态：按下开始录、松开触发转写。返回更新后的状态。"""
+    global _caps_before, _ptt_blocked_until_release
     if _busy:
         return ptt_active, ptt_pressed_at
     down = ptt_down()
     now = time.monotonic()
-    global _caps_before
+    if not down:
+        _ptt_blocked_until_release = False  # 松开后才允许下一次录音尝试
     if down and not ptt_active:
+        if _ptt_blocked_until_release:
+            return False, ptt_pressed_at  # 本次按住已失败过，别每 40ms 重试点火线
         if PTT_VK == 0x14:
             _caps_before = caps_lock_state()  # 记住按下前的大小写状态
         play_cue("start")  # 滴：开始听
+        log_event("ptt_start")
         try:
             recorder.start()
         except Exception as e:
@@ -830,6 +869,7 @@ def pump_ptt(ptt_active: bool, ptt_pressed_at: float) -> tuple[bool, float]:
             if PTT_VK == 0x14:
                 restore_caps_lock()
             log_event("mic_start_failed", error=repr(e))
+            _ptt_blocked_until_release = True  # 本次按住不再重试，等松手
             play_cue("stop")  # 和刚才的 start 配对，别让人以为还在听
             return False, ptt_pressed_at
         return True, now
@@ -842,6 +882,7 @@ def pump_ptt(ptt_active: bool, ptt_pressed_at: float) -> tuple[bool, float]:
         return True, ptt_pressed_at
     if not down and ptt_active:
         restore_caps_lock()  # 松开后恢复大小写，不影响之后打字
+        log_event("ptt_stop", dur=round(now - ptt_pressed_at, 2))
         play_cue("stop")  # 咚：收到，处理中
         threading.Thread(target=do_voice_turn, daemon=True).start()
         return False, ptt_pressed_at
