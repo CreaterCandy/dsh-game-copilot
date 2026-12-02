@@ -130,7 +130,7 @@
         transform: translateY(0);
       }
       /* 打字输入条：直接长在小人头顶，和气泡共用同一套外观档位（data-style）。
-         平时 hidden；Ctrl+Alt+T 才出现，输入完立刻收起，避免挡游戏。 */
+         平时 hidden；Alt+Y 才出现，输入完立刻收起，避免挡游戏。 */
       #askbar {
         pointer-events: auto;
         position: relative;
@@ -225,7 +225,7 @@
   <body>
     <div id="root" hidden>
       <div id="bubble"><div id="heard" class="heard" hidden></div><div id="say"></div><div id="err" class="err" hidden></div></div>
-      <!-- 打字输入条夹在气泡和小人之间 = 小人的头顶；只有 Ctrl+Alt+T 才显示 -->
+      <!-- 打字输入条夹在气泡和小人之间 = 小人的头顶；只有 Alt+Y 才显示 -->
       <div id="askbar" hidden>
         <input id="askInput" type="text" placeholder="问它一句…" autocomplete="off" spellcheck="false" />
       </div>
@@ -312,7 +312,7 @@
             .then((response) => response.json().catch(() => ({})))
             .catch(() => ({}));
 
-        // ── Ctrl+Alt+T 的气泡式输入条 ────────────────────────────────────
+        // ── Alt+Y 的气泡式输入条 ────────────────────────────────────
         // 小窗本身是 focusable:false 的穿透窗，平时收不到键盘；只有输入条弹出的
         // 那一小段时间通过 gp.inputFocus(true) 临时可聚焦，Enter/Esc 后立刻收回。
         let inputOpen = false;
@@ -593,7 +593,7 @@
           const pet = sections.pet?.data;
           const typeInput = sections.typeInput?.data;
 
-          // Ctrl+Alt+T 的请求从 /state 过来（热键进程与小窗进程唯一公共通道）。
+          // Alt+Y 的请求从 /state 过来（热键进程与小窗进程唯一公共通道）。
           if (typeInput?.active && Number(typeInput.at) !== shownInputAt) {
             openInput(typeInput.at);
           } else if (inputOpen && !typeInput?.active) {

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""Ctrl+Alt+T 打字提问的**兜底输入框**：回车把问题交给 ask.py 走同一条问答链路。
+r"""Alt+Y 打字提问的**兜底输入框**：回车把问题交给 ask.py 走同一条问答链路。
 
 正常情况下，热键守护会先请桌宠小窗在小人头顶弹一条气泡式输入条（见 overlay.html
 的 #askbar），那里临时把小窗切成可聚焦，视觉和回答气泡完全一致，输入完立刻收回去。
@@ -16,7 +16,7 @@ r"""Ctrl+Alt+T 打字提问的**兜底输入框**：回车把问题交给 ask.py
 Enter 发送、Esc 取消是默认操作，界面不再用小字重复说明。
 
 注意：Windows 下输入框要拿到键盘焦点，全屏独占游戏会短暂退出全屏——这是系统限制，
-和微软 Gaming Copilot 的打字输入一样。不方便的话用 Ctrl+Alt+W 剪贴板问答（全程不切窗）。
+和微软 Gaming Copilot 的打字输入一样。不方便的话用 Alt+V 剪贴板问答（全程不切窗）。
 """
 
 from __future__ import annotations

@@ -128,10 +128,12 @@ export const DEFAULTS = {
     ptt: 'capslock',
     extra: {
       askScreen: { enabled: true, key: 'ctrl+alt+q' },
-      speakClipboard: { enabled: true, key: 'ctrl+alt+w' },
-      exit: { enabled: true, key: 'ctrl+alt+shift+q' },
+      // ctrl+alt+w/t 撞微信隐藏窗口与 QQ 闪传；alt+v/y 单修饰键更轻，
+      // 且不会抢走 Word 里的 Ctrl+U/J（下划线 / 两端对齐）。
+      speakClipboard: { enabled: true, key: 'alt+v' },
+      exit: { enabled: true, key: 'ctrl+alt+shift+x' },
       toggleWindow: { enabled: true, key: 'ctrl+alt+h' },
-      typeQuestion: { enabled: true, key: 'ctrl+alt+t' },
+      typeQuestion: { enabled: true, key: 'alt+y' },
     },
   },
 

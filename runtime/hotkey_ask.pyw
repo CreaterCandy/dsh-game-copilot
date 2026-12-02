@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""后台热键守护：Ctrl+Alt+Q 一键问画面并念出来；Ctrl+Alt+W 念剪贴板文字。
+r"""后台热键守护（已废弃，现由 ptt_voice.pyw 承担）：Ctrl+Alt+Q 问画面；Alt+V 剪贴板问答。
 
-用 pythonw 启动，无控制台窗口。退出：Ctrl+Alt+Shift+Q。
+用 pythonw 启动，无控制台窗口。退出：Ctrl+Alt+Shift+X。
 依赖：pywin32（已在 runtime/venv 中）。
 """
 

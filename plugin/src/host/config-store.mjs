@@ -42,6 +42,9 @@ export function writeUserConfig(patch) {
     // 同理：这次写带了 tts，说明用户在设置页动过语音（含倍速），
     // 旧版"1.2 倍速"的出厂默认以后不再纠正他。
     if (Object.prototype.hasOwnProperty.call(patch ?? {}, 'tts')) merged.autoRateOptIn = true;
+    // 设置页每次保存都会带 hotkeys（含 5 个启用勾选），
+    // 所以有这个标记就说明热键是用户自己定过的，默认键位迁移不许翻回去。
+    if (Object.prototype.hasOwnProperty.call(patch ?? {}, 'hotkeys')) merged.hotkeyOptIn = true;
     writeFileSync(CONFIG_FILE, JSON.stringify(merged, null, 2), 'utf8');
     return true;
   } catch {
@@ -84,6 +87,55 @@ export function migrateTtsSpeedDefault() {
   return writeUserConfig({
     tts: { ...tts, speed: 0, edgeRate: tts.edgeRate ?? '+0%' },
   });
+}
+
+/**
+ * 一次性迁移：旧默认热键 ctrl+alt+w/t 撞微信隐藏窗口、QQ 闪传，
+ * 新默认改成 alt+v（剪贴板问答）/ alt+y（打字提问）/ ctrl+alt+shift+x（退出）。
+ *
+ * 只纠正"仍等于旧默认值、且用户从没在设置页保存过热键"的项：
+ *   - 有 hotkeyOptIn 标记（设置页保存过）→ 一律不动，哪怕值正好是旧默认；
+ *   - 用户自己录成别的值 → 不动；
+ *   - 问画面 / 显隐小窗没变 → 不动。
+ * 返回 true 表示这次真改了，调用方据此写一行日志。
+ */
+export function migrateHotkeyDefaults() {
+  const stored = readUserConfig();
+  if (stored.hotkeyOptIn) return false;
+  const hk = stored.hotkeys;
+  if (!hk || typeof hk !== 'object') return false;
+
+  const changes = {
+    speakClipboard: ['ctrl+alt+w', 'alt+v'],
+    typeQuestion: ['ctrl+alt+t', 'alt+y'],
+    exit: ['ctrl+alt+shift+q', 'ctrl+alt+shift+x'],
+  };
+  const compact = (s) => typeof s === 'string' ? s.replace(/\s/g, '').toLowerCase() : '';
+  const extra = hk.extra && typeof hk.extra === 'object' ? hk.extra : null;
+  let next = null;
+
+  if (extra) {
+    // 配置样例与新版设置页都是嵌套写法：{ name: { enabled, key } }
+    for (const [name, [oldKey, newKey]] of Object.entries(changes)) {
+      const item = extra[name];
+      if (!item || typeof item !== 'object') continue;
+      if (compact(item.key) !== oldKey) continue;
+      next = next || { ...hk, extra: { ...extra } };
+      next.extra[name] = { ...item, key: newKey };
+    }
+  } else {
+    // 极早期扁平写法：{ name: 'ctrl+alt+w' }，逐项改字符串即可
+    for (const [name, [oldKey, newKey]] of Object.entries(changes)) {
+      if (compact(hk[name]) !== oldKey) continue;
+      next = next || { ...hk };
+      next[name] = newKey;
+    }
+  }
+  if (!next) return false;
+  // 必须包一层 hotkeys 写盘：writeUserConfig 是把 patch 合到用户配置顶层，
+  // 直接传 next 会把 ptt/extra 摊到顶层。带 hotkeys 还会打上 hotkeyOptIn，
+  // 保证迁移只跑一次。
+  return writeUserConfig({ hotkeys: next });
 }
 
 export { CONFIG_FILE };

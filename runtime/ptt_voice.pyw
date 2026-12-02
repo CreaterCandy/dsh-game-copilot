@@ -136,9 +136,9 @@ def normalize_hotkeys(cfg: dict) -> dict:
 
     defaults = {
         "ask_screen": "ctrl+alt+q",
-        "speak_clipboard": "ctrl+alt+w",
-        "exit": "ctrl+alt+shift+q",
-        "type_question": "ctrl+alt+t",
+        "speak_clipboard": "alt+v",
+        "exit": "ctrl+alt+shift+x",
+        "type_question": "alt+y",
         "toggle_window": "ctrl+alt+h",
     }
     for new_name, old_name in mapping.items():
@@ -248,7 +248,7 @@ def _hotkey_specs() -> list:
 
 
 def _hk_text(cfg_key: str) -> str:
-    """把配置里的热键显示成 ctrl+alt+w，报错时用户能直接对照着改。"""
+    """把配置里的热键显示成 alt+v，报错时用户能直接对照着改。"""
     spec = HK.get(cfg_key) or {}
     parts = [str(m).lower() for m in (spec.get("modifiers") or [])]
     parts.append(str(spec.get("key") or "").lower())
@@ -258,7 +258,7 @@ def _hk_text(cfg_key: str) -> str:
 def _register_oneshot_hotkeys(quiet: bool = False) -> list:
     """逐个注册一次性热键；**某个键被占用只停用它，绝不拖垮整个守护**。
 
-    2026-11-25 work 侧实测踩坑：ctrl+alt+w / ctrl+alt+t 被 RustDesk 一类软件占着，
+    2026-11-25 work 侧实测踩坑：旧默认 ctrl+alt+w / ctrl+alt+t 被 RustDesk 一类软件占着，
     旧代码任何一条失败就 SystemExit(1)，结果 Caps Lock 按住说话（靠轮询取键，
     压根不抢热键、不可能冲突）也一起用不了。核心功能不该被附加热键连坐。
     旧弹窗还把原因写死成"Caps Lock 被占用"，直接把人带偏——它根本不会冲突。
@@ -383,7 +383,13 @@ def resolve_input_device():
         log_event("mic_selected", device="system-default", reason="no device_name configured")
         return None
 
-    import sounddevice as sd
+    try:
+        import sounddevice as sd
+    except Exception as e:
+        # 依赖没装 / PortAudio 加载失败时退回系统默认设备，
+        # 真正的录音失败会在 recorder.start() 那一层兜住，不让守护退出。
+        log_event("sounddevice_import_failed", error=repr(e))
+        return None
 
     needle = str(name_spec).lower()
     candidates = [
@@ -807,7 +813,25 @@ def pump_ptt(ptt_active: bool, ptt_pressed_at: float) -> tuple[bool, float]:
         if PTT_VK == 0x14:
             _caps_before = caps_lock_state()  # 记住按下前的大小写状态
         play_cue("start")  # 滴：开始听
-        recorder.start()
+        try:
+            recorder.start()
+        except Exception as e:
+            # 麦克风被占 / 采样率不支持 / PortAudio 报错：只让这一次按住失效，
+            # 守护必须活着等下一次。以前这里没有保护，异常一路冒到 message_loop
+            # 的 finally → daemon_stopped → 进程退出，用户看到的就是
+            # "按一下大写锁定响一声，然后热键守护全程关闭，重启插件也一样"。
+            recorder.active = False
+            try:
+                if recorder.stream is not None:
+                    recorder.stream.close()
+            except Exception:
+                pass
+            recorder.stream = None
+            if PTT_VK == 0x14:
+                restore_caps_lock()
+            log_event("mic_start_failed", error=repr(e))
+            play_cue("stop")  # 和刚才的 start 配对，别让人以为还在听
+            return False, ptt_pressed_at
         return True, now
     if down and ptt_active:
         if now - ptt_pressed_at >= float(REC.get("max_secs", 30)):
@@ -832,7 +856,7 @@ def pump_messages() -> bool:
         if not got:
             return True
         # pywin32 的 PeekMessage 返回 6 元组 (hwnd, message, wparam, lparam, time, pt)，
-        # 早期按 4 个解包 → 一收到消息就 ValueError 崩掉整个守护（Ctrl+Alt+W/Q 全失效）。
+        # 早期按 4 个解包 → 一收到消息就 ValueError 崩掉整个守护（所有一次性热键全失效）。
         # 用下标取值，不依赖元组长度，兼容不同 pywin32 版本。
         message, wparam = msg[1], msg[2]
         if message == win32con.WM_HOTKEY:
@@ -842,11 +866,11 @@ def pump_messages() -> bool:
                 if wparam == ID_ASK:
                     run_one_shot("ask.py", [])
                 elif wparam == ID_SPEAK:
-                    # Ctrl+Alt+W：剪贴板里的问题当提问送进完整链路（截图判断 +
+                    # Alt+V：剪贴板里的问题当提问送进完整链路（截图判断 +
                     # 模型作答 + 气泡/TTS）；不再只是把文字念一遍。
                     run_one_shot("ask.py", ["--clipboard"])
                 elif wparam == ID_TYPE:
-                    # Ctrl+Alt+T：优先让桌宠小窗在宠物头顶弹气泡式输入条；
+                    # Alt+Y：优先让桌宠小窗在宠物头顶弹气泡式输入条；
                     # 没开小窗时退回独立输入框，保证热键永远有反馈。
                     if not request_overlay_input():
                         run_one_shot("type_ask.pyw", [])

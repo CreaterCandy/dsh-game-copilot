@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Ctrl+Alt+W：把剪贴板文字用当前 TTS 后端念出来。"""
+"""旧脚本：把剪贴板文字用当前 TTS 后端念出来。
+
+现守护走 ask.py --clipboard 做「剪贴板问答」（截图+模型+气泡+TTS），此脚本不再被调用。
+"""
 
 from __future__ import annotations
 

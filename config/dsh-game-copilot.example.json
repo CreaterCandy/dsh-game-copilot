@@ -25,10 +25,10 @@
     "ptt": "capslock",
     "extra": {
       "askScreen": { "enabled": true, "key": "ctrl+alt+q" },
-      "speakClipboard": { "enabled": true, "key": "ctrl+alt+w" },
-      "exit": { "enabled": true, "key": "ctrl+alt+shift+q" },
+      "speakClipboard": { "enabled": true, "key": "alt+v" },
+      "exit": { "enabled": true, "key": "ctrl+alt+shift+x" },
       "toggleWindow": { "enabled": true, "key": "ctrl+alt+h" },
-      "typeQuestion": { "enabled": true, "key": "ctrl+alt+t" }
+      "typeQuestion": { "enabled": true, "key": "alt+y" }
     }
   },
   "tts": {

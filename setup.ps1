@@ -204,6 +204,25 @@ if ($pyLauncher) {
         $ErrorActionPreference = $probeEap
     }
 }
+# uv 装的 Python 既不在 py 注册表、也不在 PATH（work 侧实测：py -3.12 返回空、
+# PATH 里是 3.11，合格的 3.12 藏在 %APPDATA%\uv\python\cpython-3.12.*\）。
+# 报错文案第 3 条既然建议用 uv，这里就必须认它，否则提示与探测自相矛盾。
+foreach ($uvRoot in @((Join-Path $env:APPDATA 'uv\python'), (Join-Path $env:LOCALAPPDATA 'uv\python'))) {
+    if (-not $uvRoot -or -not (Test-Path -LiteralPath $uvRoot)) { continue }
+    try {
+        # 注意：FileSystem 的 -Filter 只认 * 和 ?，不支持 [2-9] 字符范围，
+        # 用它会导致 uv 目录一个都扫不到（实测踩过），这里改用正则。
+        Get-ChildItem -LiteralPath $uvRoot -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^cpython-3\.1[2-9]' } |
+            Sort-Object Name -Descending |
+            ForEach-Object {
+                $exe = Join-Path $_.FullName 'python.exe'
+                if (Test-Path -LiteralPath $exe) { $candidates += $exe }
+            }
+    } catch {
+        Write-Host "  uv 目录探测失败，跳过：$uvRoot" -ForegroundColor DarkGray
+    }
+}
 foreach ($n in @('python', 'python3')) {
     $c = Get-Command $n -ErrorAction SilentlyContinue
     if ($c) { $candidates += $c.Source }
@@ -247,6 +266,10 @@ requirements.txt 里锁定的 numpy 2.5.x 只支持 3.12+，低版本装不上�
   1) 装 Python 3.12+（安装时勾 Add to PATH），然后重跑本脚本；
   2) 已装 py 启动器的话：py -3.12 -m venv runtime\venv，再重跑本脚本；
   3) 用 uv：winget install astral-sh.uv，再 uv python install 3.12。
+     uv 装的解释器默认不在 PATH；本版若仍报找不到，临时加进 PATH 再重跑：
+       `$env:PATH = "<uv 安装目录>;`$env:PATH"
+     <uv 安装目录> 形如 %APPDATA%\uv\python\cpython-3.12.11-windows-x86_64-none。
+     下一版会自动扫描 uv 目录，不用再手动加。
 "@
 }
 

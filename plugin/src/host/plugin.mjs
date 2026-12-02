@@ -39,7 +39,7 @@ import {
   matchesGame,
   normalizeConfig,
 } from './config.mjs';
-import { migrateAutoSpeakOff, migrateTtsSpeedDefault, readUserConfig, writeUserConfig } from './config-store.mjs';
+import { migrateAutoSpeakOff, migrateHotkeyDefaults, migrateTtsSpeedDefault, readUserConfig, writeUserConfig } from './config-store.mjs';
 import { electronBinary, startOverlayWindow } from './desktop-window.mjs';
 import { redactVisionApi, testCustomApi } from './vision-api.mjs';
 import { runProbe } from './http-llm.mjs';
@@ -243,6 +243,11 @@ export function apply(ctx, config) {
   if (migrateTtsSpeedDefault()) {
     log('warn', '语速默认值已改为「1.0 倍（原速）」（旧版出厂是 1.2 倍）：想调回来在设置页「音色 / 语速」选');
   }
+  // 旧默认热键 ctrl+alt+w/t 撞微信隐藏窗口、QQ 闪传，改成 alt+v / alt+y。
+  // 只纠正从没在设置页保存过热键、且值仍是旧默认的用户；手改过的一律不动。
+  if (migrateHotkeyDefaults()) {
+    log('warn', '默认热键已改为 Alt+V（剪贴板问答）/ Alt+Y（打字提问）/ Ctrl+Alt+Shift+X（退出）：旧默认撞微信与 QQ，想改回在设置页自行录键');
+  }
   // 用户覆盖（设置页改的）叠在行配置之上：行配置是"出厂默认/部署默认"，用户改的进 config.json
   const settings = normalizeConfig({ ...(config ?? {}), ...readUserConfig() });
 
@@ -270,7 +275,7 @@ export function apply(ctx, config) {
     /** 熔断到期时间戳（0 = 没暂停） */
     visionPausedUntil: 0,
   };
-  /** 置顶小窗的句柄：Ctrl+Alt+T 要靠它判断"气泡输入条能不能弹在宠物头顶"。 */
+  /** 置顶小窗的句柄：Alt+Y 要靠它判断"气泡输入条能不能弹在宠物头顶"。 */
   let overlayHandle = null;
 
   // 上次拖到哪里，这次还放那里（patch 里的 windowX/windowY 优先）
@@ -466,7 +471,7 @@ export function apply(ctx, config) {
       sendJson(res, 200, { ok: true, hidden: next, persisted });
       return;
     }
-    // Ctrl+Alt+T：热键守护请小窗在宠物头顶弹气泡式输入条。
+    // Alt+Y：热键守护请小窗在宠物头顶弹气泡式输入条。
     // 热键在 Python 进程、小窗在独立 Electron 进程，state 是两边本来就在轮询的公共通道。
     if (method === 'POST' && route === '/type-ask/start') {
       const body = await readJson(req);
@@ -521,7 +526,12 @@ export function apply(ctx, config) {
         200,
         {
           ok: true,
-          config: publicConfig(session.settings),
+          // 当前实际在用的模型：设置页要显示，否则用户不知道自己问的是谁。
+          // 只回 provider/model 两个字段，不带 DSH 服务里可能的其它上下文。
+          config: Object.assign(publicConfig(session.settings), (() => {
+            const sel = resolveSelection(ctx, session.settings);
+            return { actualSelection: { provider: sel.provider || '', model: sel.model || '' } };
+          })()),
           defaults: DEFAULTS,
           askPresets: ASK_MODEL_PRESETS,
           askBackendPresets: ASK_BACKEND_PRESETS,
@@ -1179,16 +1189,23 @@ export function apply(ctx, config) {
   }
 }
 
-/** 模型选择：插件配置优先，留空跟随"当前对话用的模型"（与 dsh-pet 同一套候选链）。 */
+/** 模型选择：设置页指定优先，留空跟随 DSH 全局默认 agent 模型。 */
 function resolveSelection(ctx, config) {
-  if (config.provider && config.model) return { provider: config.provider, model: config.model };
+  let current = null;
   try {
-    const current = typeof ctx.get === 'function' ? ctx.get('agentDefaultModel', false) : null;
-    const selection = current?.currentSelection?.();
-    if (selection?.provider && selection?.model) return { provider: selection.provider, model: selection.model };
+    const service = typeof ctx.get === 'function' ? ctx.get('agentDefaultModel', false) : null;
+    current = service?.currentSelection?.() || null;
   } catch {
     // 拿不到就走空，由调用方报错
   }
+  // 用户在设置页只填了模型名：沿用 DSH 当前 provider，只替换模型。
+  // provider 由登录态决定，不该让用户手填；旧逻辑要求 provider && model 同时有，
+  // 结果"指定模型"框填了也不生效。config.provider 仍兼容老的手写配置。
+  if (config.model) {
+    const provider = String(config.provider || current?.provider || '').trim();
+    if (provider) return { provider, model: config.model };
+  }
+  if (current?.provider && current?.model) return { provider: current.provider, model: current.model };
   return { provider: config.provider, model: config.model };
 }
 

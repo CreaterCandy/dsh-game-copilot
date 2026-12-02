@@ -315,8 +315,10 @@ body.embed .wrap{gap:12px;}
       <div data-page-node-id="frHPCzzqyXu7jXgsF1BMrN" class="row">
         <div data-page-node-id="5xim15A8bbdw2FKEwQSIga" class="row__label">模型</div>
         <div data-page-node-id="ELMV05RmDyCvfPiSDy4yCQ" class="row__body">
-          <span data-page-node-id="Av4SjwRsjMgwBLJlJ5sqes" class="pill" id="cloudModelPill">跟随 DSH 当前会话模型</span>
-          <p class="hint">用哪个模型由 DSH 决定（就是你在 DSH 对话框里选的那个），这里不用也不能选。</p>
+          <span data-page-node-id="Av4SjwRsjMgwBLJlJ5sqes" class="pill" id="cloudModelPill">正在读取…</span>
+          <p class="hint">这是 DSH 的全局默认 agent 模型，跟你开了几个对话框、每个选什么都没关系。</p>
+          <div class="fld" style="margin-top:6px"><input type="text" id="cloudModelOverride" value="" placeholder="留空 = 跟随 DSH 默认" style="flex:1 1 220px"></div>
+          <p class="hint">填了就固定用这个模型名；provider 沿用 DSH 当前登录态，不用你填。</p>
         </div>
       </div>
     </div>
@@ -398,17 +400,17 @@ body.embed .wrap{gap:12px;}
           </div>
           <div data-page-node-id="L07aS7x3DHn76LgIW6fju7" class="hk-cell">
             <label data-page-node-id="nJzD4oQEaXBKGZAJ69D1li" class="hk-on"><input data-page-node-id="Dcwv6POyV4yy96cHawO98x" type="checkbox" data-hk-on="clip" checked=""> 剪贴板问答</label>
-            <input data-page-node-id="sud3mSzIV21I3BEvkKaBmD" type="text" value="Ctrl + Alt + W" readonly="" data-hk="clip">
+            <input data-page-node-id="sud3mSzIV21I3BEvkKaBmD" type="text" value="Alt + V" readonly="" data-hk="clip">
             <p class="hint">复制问题 → 按键直接问</p>
           </div>
           <div class="hk-cell">
             <label class="hk-on"><input type="checkbox" data-hk-on="type" checked=""> 打字提问</label>
-            <input type="text" value="Ctrl + Alt + T" readonly="" data-hk="type">
+            <input type="text" value="Alt + Y" readonly="" data-hk="type">
             <p class="hint">在小人头顶弹出输入条</p>
           </div>
           <div data-page-node-id="A4scjbHNcMdx0I5o05Z42H" class="hk-cell">
             <label data-page-node-id="CFBcAzppU4AeJhUPr3KQRG" class="hk-on"><input data-page-node-id="RspHLys3726rMMY3ECZGZQ" type="checkbox" data-hk-on="exit" checked=""> 退出守护</label>
-            <input data-page-node-id="wakaFU0Y0N3yoHZT9l6jCk" type="text" value="Ctrl + Alt + Shift + Q" readonly="" data-hk="exit">
+            <input data-page-node-id="wakaFU0Y0N3yoHZT9l6jCk" type="text" value="Ctrl + Alt + Shift + X" readonly="" data-hk="exit">
           </div>
         </div>
         <p data-page-node-id="Awkeh4ubpHKlUEiHl8TUN6" class="hint" data-tip="也不参与冲突检查；四个都可以关，退出守护关掉还有「停止」按钮兜底">关掉 = 该键整个不注册</p>
@@ -658,8 +660,8 @@ body.embed .wrap{gap:12px;}
           </div>
         </div>
         <div data-page-node-id="n0d1Bv4YVht95zrgMMmVk3" class="row">
-          <div data-page-node-id="rP3WAKxcWI4r0fKLBlqWcX" class="row__label">默认档位</div>
-          <div data-page-node-id="3BW65KhC19MxY0aJ8ZQamo" class="row__body"><span data-page-node-id="5PYkEMNuTWbhHiQ9BU3R31" class="pill">跟随 DSH 当前会话模型</span><p data-page-node-id="7y0uXcHswcbX0NJzs8X9t5" class="hint">用哪个模型由 DSH 决定，和上面 ① 是同一份设置，这里不用选。</p></div>
+          <div data-page-node-id="rP3WAKxcWI4r0fKLBlqWcX" class="row__label">当前模型</div>
+          <div data-page-node-id="3BW65KhC19MxY0aJ8ZQamo" class="row__body"><span class="pill" id="cloudModelPill2">正在读取…</span><p class="hint">走 DSH 全局默认 agent 模型；要固定用某个，在上方①「模型」里填模型名。</p></div>
         </div>
       </div>
     </details>
@@ -1356,13 +1358,34 @@ body.embed .wrap{gap:12px;}
       inWinW.value = c.windowWidth || 340;
       inWinH.value = c.windowHeight || 360;
       var hk = c.hotkeys || {};
-      var map = { ptt: 'ptt', ask: 'askScreen', clipboard: 'speakClipboard', exit: 'exit', toggle: 'toggleWindow', type: 'typeQuestion' };
+      // 后端结构是 { ptt:'...', extra:{ askScreen:{enabled,key}, ... } }。
+      // 早先这里读扁平的 hk.askScreen，永远 undefined → 输入框退回 HTML 初值，
+      // 用户改过保存后重开就像"没保存"。按真实结构读写，勾选状态一起回填。
+      var extra = hk.extra || {};
+      var map = { ptt: 'ptt', ask: 'askScreen', clip: 'speakClipboard', exit: 'exit', type: 'typeQuestion', toggle: 'toggleWindow' };
       Object.keys(map).forEach(function (dom) {
         var el = document.querySelector('[data-hk="' + dom + '"]');
-        var saved = hk[map[dom]];
+        var saved = dom === 'ptt' ? hk.ptt : extra[map[dom]];
         var key = typeof saved === 'string' ? saved : saved && saved.key;
-        if (el && key) el.value = key.replace(/\+/g, ' + ').replace(/ /g, '');
+        if (el && key) el.value = key.replace(/\+/g, ' + ');
+        var cb = document.querySelector('[data-hk-on="' + dom + '"]');
+        if (cb && saved && typeof saved === 'object') {
+          cb.checked = saved.enabled !== false;
+          cb.dispatchEvent(new Event('change'));
+        }
       });
+      // 当前实际在用的模型（后端从 DSH 全局默认解析，或从"指定模型"覆盖）。
+      // 以前模型名只写日志不送前端，用户开了好几个对话框也不知道问的是谁。
+      var sel = c.actualSelection || {};
+      var who = sel.model
+        ? (sel.provider ? sel.provider + ' / ' + sel.model : sel.model)
+        : '未连接 DSH 模型服务';
+      var pill = document.getElementById('cloudModelPill');
+      if (pill) pill.textContent = '当前实际模型：' + who;
+      var pill2 = document.getElementById('cloudModelPill2');
+      if (pill2) pill2.textContent = '当前实际模型：' + who;
+      var ov = document.getElementById('cloudModelOverride');
+      if (ov) ov.value = c.model || '';
       applySource();
       syncPill();
       syncVoice();
@@ -1372,11 +1395,17 @@ body.embed .wrap{gap:12px;}
 
     function collect() {
       var cap = picked('capmode');
-      var hk = {};
-      var map = { ptt: 'ptt', ask: 'askScreen', clipboard: 'speakClipboard', exit: 'exit', toggle: 'toggleWindow', type: 'typeQuestion' };
+      // 与后端 normalizeHotkeys 对齐：ptt 是字符串，其余是 extra[name] = {enabled,key}。
+      // 早先写扁平串会被 normalize 强制 enabled:true，勾选框关掉也存不住。
+      var hk = { extra: {} };
+      var map = { ptt: 'ptt', ask: 'askScreen', clip: 'speakClipboard', exit: 'exit', type: 'typeQuestion', toggle: 'toggleWindow' };
       Object.keys(map).forEach(function (dom) {
         var el = document.querySelector('[data-hk="' + dom + '"]');
-        if (el) hk[map[dom]] = el.value.replace(/\s/g, '').toLowerCase();
+        if (!el) return;
+        var key = el.value.replace(/\s/g, '').toLowerCase();
+        if (dom === 'ptt') { hk.ptt = key; return; }
+        var cb = document.querySelector('[data-hk-on="' + dom + '"]');
+        hk.extra[map[dom]] = { enabled: cb ? cb.checked : true, key: key };
       });
       return {
         askBackend: srcSel.value,
@@ -1388,6 +1417,9 @@ body.embed .wrap{gap:12px;}
           apiKey: val('inApiKey', '').trim(),
           vision: cap === 'vision' ? 'yes' : cap === 'text' ? 'no' : 'auto',
         },
+        // DSH 来源下手工指定的模型名；provider 不在这里填，后端沿用当前登录态。
+        // 注意这不是 askModel（按键问答档位），别混。
+        model: srcSel.value === 'dsh' ? val('cloudModelOverride', '').trim() : '',
         captureTarget: val('selCapture', 'auto'),
         // 以前这几项根本没进 collect()：界面能改、保存后毫无变化（用户实测反馈）
         intervalSec: Number(val('inInterval', 45)) || 45,
