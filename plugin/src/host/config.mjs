@@ -133,7 +133,7 @@ export const DEFAULTS = {
       speakClipboard: { enabled: true, key: 'alt+v' },
       exit: { enabled: true, key: 'ctrl+alt+shift+x' },
       toggleWindow: { enabled: true, key: 'ctrl+alt+h' },
-      typeQuestion: { enabled: true, key: 'alt+y' },
+      typeQuestion: { enabled: true, key: 'alt+x' },
     },
   },
 

@@ -138,7 +138,7 @@ def normalize_hotkeys(cfg: dict) -> dict:
         "ask_screen": "ctrl+alt+q",
         "speak_clipboard": "alt+v",
         "exit": "ctrl+alt+shift+x",
-        "type_question": "alt+y",
+        "type_question": "alt+x",
         "toggle_window": "ctrl+alt+h",
     }
     for new_name, old_name in mapping.items():
@@ -870,7 +870,7 @@ def pump_messages() -> bool:
                     # 模型作答 + 气泡/TTS）；不再只是把文字念一遍。
                     run_one_shot("ask.py", ["--clipboard"])
                 elif wparam == ID_TYPE:
-                    # Alt+Y：优先让桌宠小窗在宠物头顶弹气泡式输入条；
+                    # Alt+X：优先让桌宠小窗在宠物头顶弹气泡式输入条；
                     # 没开小窗时退回独立输入框，保证热键永远有反馈。
                     if not request_overlay_input():
                         run_one_shot("type_ask.pyw", [])

@@ -243,10 +243,10 @@ export function apply(ctx, config) {
   if (migrateTtsSpeedDefault()) {
     log('warn', '语速默认值已改为「1.0 倍（原速）」（旧版出厂是 1.2 倍）：想调回来在设置页「音色 / 语速」选');
   }
-  // 旧默认热键 ctrl+alt+w/t 撞微信隐藏窗口、QQ 闪传，改成 alt+v / alt+y。
+  // 旧默认热键 ctrl+alt+w/t 撞微信隐藏窗口、QQ 闪传，改成 alt+v / alt+x。
   // 只纠正从没在设置页保存过热键、且值仍是旧默认的用户；手改过的一律不动。
   if (migrateHotkeyDefaults()) {
-    log('warn', '默认热键已改为 Alt+V（剪贴板问答）/ Alt+Y（打字提问）/ Ctrl+Alt+Shift+X（退出）：旧默认撞微信与 QQ，想改回在设置页自行录键');
+    log('warn', '默认热键已改为 Alt+V（剪贴板问答）/ Alt+X（打字提问）/ Ctrl+Alt+Shift+X（退出）：旧默认撞微信与 QQ，想改回在设置页自行录键');
   }
   // 用户覆盖（设置页改的）叠在行配置之上：行配置是"出厂默认/部署默认"，用户改的进 config.json
   const settings = normalizeConfig({ ...(config ?? {}), ...readUserConfig() });
@@ -275,7 +275,7 @@ export function apply(ctx, config) {
     /** 熔断到期时间戳（0 = 没暂停） */
     visionPausedUntil: 0,
   };
-  /** 置顶小窗的句柄：Alt+Y 要靠它判断"气泡输入条能不能弹在宠物头顶"。 */
+  /** 置顶小窗的句柄：Alt+X 要靠它判断"气泡输入条能不能弹在宠物头顶"。 */
   let overlayHandle = null;
 
   // 上次拖到哪里，这次还放那里（patch 里的 windowX/windowY 优先）
@@ -471,7 +471,7 @@ export function apply(ctx, config) {
       sendJson(res, 200, { ok: true, hidden: next, persisted });
       return;
     }
-    // Alt+Y：热键守护请小窗在宠物头顶弹气泡式输入条。
+    // Alt+X：热键守护请小窗在宠物头顶弹气泡式输入条。
     // 热键在 Python 进程、小窗在独立 Electron 进程，state 是两边本来就在轮询的公共通道。
     if (method === 'POST' && route === '/type-ask/start') {
       const body = await readJson(req);

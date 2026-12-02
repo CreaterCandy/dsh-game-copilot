@@ -91,7 +91,7 @@ export function migrateTtsSpeedDefault() {
 
 /**
  * 一次性迁移：旧默认热键 ctrl+alt+w/t 撞微信隐藏窗口、QQ 闪传，
- * 新默认改成 alt+v（剪贴板问答）/ alt+y（打字提问）/ ctrl+alt+shift+x（退出）。
+ * 新默认改成 alt+v（剪贴板问答）/ alt+x（打字提问）/ ctrl+alt+shift+x（退出）。
  *
  * 只纠正"仍等于旧默认值、且用户从没在设置页保存过热键"的项：
  *   - 有 hotkeyOptIn 标记（设置页保存过）→ 一律不动，哪怕值正好是旧默认；
@@ -107,7 +107,7 @@ export function migrateHotkeyDefaults() {
 
   const changes = {
     speakClipboard: ['ctrl+alt+w', 'alt+v'],
-    typeQuestion: ['ctrl+alt+t', 'alt+y'],
+    typeQuestion: ['ctrl+alt+t', 'alt+x'],
     exit: ['ctrl+alt+shift+q', 'ctrl+alt+shift+x'],
   };
   const compact = (s) => typeof s === 'string' ? s.replace(/\s/g, '').toLowerCase() : '';
