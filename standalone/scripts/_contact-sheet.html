@@ -1,0 +1,85 @@
+<!doctype html>
+<html><head><meta charset="UTF-8"><title>contact sheet</title></head>
+<body style="margin:0;background:#1b1d22">
+<script>
+// 生成动画接触印相：每段动画取 3 个时间点，横向排列，
+// 并叠加两条横线——红=整体包围盒顶（alpha>20），绿=实心头顶（实心连续宽≥10%帧宽）。
+// 两条线差距大，说明包围盒顶落在呆毛/音符/抬手等细高元素上。
+async function buildSheet(files, base) {
+  const CELL_W = 200, CELL_H = 120, TIMES = [0.15, 0.5, 0.85];
+  const cols = TIMES.length, rows = files.length;
+  const canvas = document.createElement('canvas');
+  canvas.width = CELL_W * cols;
+  canvas.height = CELL_H * rows;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#1b1d22'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  for (let fi = 0; fi < files.length; fi++) {
+    const file = files[fi];
+    const video = document.createElement('video');
+    video.src = base + encodeURIComponent(file);
+    video.muted = true; video.playsInline = true;
+    await new Promise((res, rej) => {
+      video.onloadeddata = res;
+      video.onerror = () => rej(new Error('load failed ' + file));
+    });
+    const W = 320;
+    const H = Math.max(1, Math.round(W * video.videoHeight / video.videoWidth));
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    const cc = c.getContext('2d', { willReadFrequently: true });
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    let boxTop = H, headTop = H;
+    for (let ti = 0; ti < TIMES.length; ti++) {
+      const target = Math.min(duration * TIMES[ti], Math.max(0, duration - 0.05));
+      await new Promise(res => {
+        const done = () => { video.removeEventListener('seeked', done); res(); };
+        video.addEventListener('seeked', done);
+        video.currentTime = target;
+      });
+      cc.clearRect(0, 0, W, H);
+      cc.drawImage(video, 0, 0, W, H);
+      const data = cc.getImageData(0, 0, W, H).data;
+      // 逐行统计：最上实心行、首个「实心连续宽≥10%」行
+      for (let y = 0; y < H; y++) {
+        let anySolid = false, run = 0, firstWide = -1, firstWideMid = 0;
+        for (let x = 0; x <= W; x++) {
+          const solid = x < W && data[(y * W + x) * 4 + 3] > 128;
+          const faint = x < W && data[(y * W + x) * 4 + 3] > 20;
+          if (faint && boxTop === H) boxTop = y;
+          if (solid) {
+            anySolid = true;
+            run++;
+            if (firstWide < 0 && run >= W * 0.10) { firstWide = x; }
+          } else {
+            if (firstWide >= 0 && firstWideMid === 0) firstWideMid = (firstWide + x) / 2;
+            run = 0;
+          }
+          if (x === W && firstWide >= 0 && firstWideMid === 0) firstWideMid = (firstWide + W) / 2;
+        }
+        if (anySolid && headTop === H && firstWide >= 0) { headTop = y; }
+      }
+      // 画到接触印相上
+      const x0 = ti * CELL_W, y0 = fi * CELL_H;
+      ctx.drawImage(c, x0 + 2, y0 + 2, CELL_W - 4, CELL_H - 4);
+      // 红线：包围盒顶（该帧）
+      const by = y0 + 2 + (boxTop / H) * (CELL_H - 4);
+      ctx.fillStyle = 'rgba(255,60,60,.9)';
+      ctx.fillRect(x0 + 2, by, CELL_W - 4, 1.5);
+      // 绿线：实心头顶
+      const hy = y0 + 2 + (headTop / H) * (CELL_H - 4);
+      ctx.fillStyle = 'rgba(60,255,120,.9)';
+      ctx.fillRect(x0 + 2, hy, CELL_W - 4, 1.5);
+      ctx.fillStyle = '#fff';
+      ctx.font = '11px sans-serif';
+      ctx.fillText(file.replace('.webm', '') + ' t=' + TIMES[ti], x0 + 5, y0 + 13);
+    }
+    // 行首写两个坐标
+    ctx.fillStyle = '#ffd479';
+    ctx.font = '11px sans-serif';
+    ctx.fillText('box=' + (boxTop / H).toFixed(3) + ' head=' + (headTop / H).toFixed(3), 4, fi * CELL_H + CELL_H - 5);
+  }
+  return canvas.toDataURL('image/png');
+}
+</script>
+</body></html>

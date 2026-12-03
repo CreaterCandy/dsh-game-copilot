@@ -1,0 +1,99 @@
+<!doctype html>
+<html><head><meta charset="UTF-8"><title>measure</title></head>
+<body style="margin:0;background:#000">
+<script>
+// 逐段测量动画里「真正有像素」的角色包围盒，并精确定位「头顶」。
+//
+// 两个概念要分开：
+//   content —— 含半透明描边的内容框（alpha > 20），用来裁剪，保证不切掉任何东西；
+//   head    —— 角色头顶（实心 ink），用来把状态标签贴在头顶正上方。
+// 之前只用「最上一个实心像素」当头顶，会落在呆毛/天线/思考泡泡这类细高元素上，
+// 于是标签浮在人物上方一大截。这里改成：向上找第一行「实心连续宽度 ≥ 帧宽 10%」的行，
+// 那才是真正头顶所在的高度；并同时给出这一行的水平中心，标签就贴在头顶正上方。
+async function measureAnimations(files, base) {
+  const results = [];
+  for (const file of files) {
+    const video = document.createElement('video');
+    video.src = base + encodeURIComponent(file);
+    video.muted = true;
+    video.playsInline = true;
+    await new Promise((resolve, reject) => {
+      video.onloadeddata = resolve;
+      video.onerror = () => reject(new Error('load failed: ' + file));
+    });
+    const W = 320;
+    const H = Math.max(1, Math.round(W * video.videoHeight / video.videoWidth));
+    const canvas = document.createElement('canvas');
+    canvas.width = W; canvas.height = H;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    let minX = W, minY = H, maxX = -1, maxY = -1;
+    // 头顶判定：实心连续段宽度 ≥ 帧宽的 10%（320*0.1 = 32px）
+    const MIN_RUN = W * 0.10;
+    let headTop = H, headCx = W / 2, headRunMax = 0;
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    for (const ratio of [0.02, 0.25, 0.5, 0.75]) {
+      const target = Math.min(Math.max(0, duration * ratio), Math.max(0, duration - 0.05));
+      await new Promise(resolve => {
+        const done = () => { video.removeEventListener('seeked', done); resolve(); };
+        video.addEventListener('seeked', done);
+        video.currentTime = target;
+      });
+      ctx.clearRect(0, 0, W, H);
+      ctx.drawImage(video, 0, 0, W, H);
+      const data = ctx.getImageData(0, 0, W, H).data;
+      for (let y = 0; y < H; y++) {
+        let runStart = -1, runMax = 0, runSumStart = 0, runSumLen = 0, runMaxMid = 0;
+        for (let x = 0; x <= W; x++) {
+          const solid = x < W && data[(y * W + x) * 4 + 3] > 128;
+          if (solid) {
+            if (runStart < 0) { runStart = x; runSumStart = x; runSumLen = 0; }
+            runSumLen++;
+            if (runMax === 0) runMaxMid = x;
+          } else {
+            const alpha = x < W ? data[(y * W + x) * 4 + 3] : 0;
+            if (alpha > 20) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+          if (runStart >= 0 && !solid) {
+            // 结束一段实心连续：记录最长段
+            if (runSumLen > runMax) { runMax = runSumLen; runMaxMid = runSumStart + runSumLen / 2; }
+            if (runSumLen >= MIN_RUN && y < headTop) {
+              headTop = y;
+              headCx = runMaxMid;
+              headRunMax = runSumLen;
+            }
+            runStart = -1; runSumLen = 0;
+          }
+        }
+        // 行尾收尾
+        if (runStart >= 0 && runSumLen > runMax) { runMax = runSumLen; runMaxMid = runSumStart + runSumLen / 2; }
+        if (runStart >= 0 && runSumLen >= MIN_RUN && y < headTop) {
+          headTop = y; headCx = runMaxMid; headRunMax = runSumLen;
+        }
+      }
+    }
+    const empty = maxX < 0;
+    results.push({
+      file,
+      videoWidth: video.videoWidth,
+      videoHeight: video.videoHeight,
+      duration: Number(duration.toFixed(2)),
+      empty,
+      left: empty ? 0 : +(minX / W).toFixed(4),
+      top: empty ? 0 : +(minY / H).toFixed(4),
+      right: empty ? 1 : +((maxX + 1) / W).toFixed(4),
+      bottom: empty ? 1 : +((maxY + 1) / H).toFixed(4),
+      // 头顶：实心连续宽度达标的第一行
+      headTop: empty ? 0 : +(headTop / H).toFixed(4),
+      headCx: empty ? 0.5 : +(headCx / W).toFixed(4),
+      headRun: empty ? 0 : +(headRunMax / W).toFixed(4),
+    });
+  }
+  return results;
+}
+</script>
+</body></html>

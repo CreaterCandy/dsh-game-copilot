@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import fs from 'node:fs';
 import { paths } from './paths.mjs';
 import { ConfigStore } from './config-store.mjs';
+import { overlaySizeForWidth } from './config.mjs';
 import { StateStore } from './state.mjs';
 import { SecretStore } from './secrets.mjs';
 import { Logger } from './log.mjs';
@@ -117,6 +118,25 @@ function clampOverlay() {
   const visible=displays.some(d=>b.x<d.bounds.x+d.bounds.width&&b.x+b.width>d.bounds.x&&b.y<d.bounds.y+d.bounds.height&&b.y+b.height>d.bounds.y);
   if(!visible) overlayWindow.setBounds({x:80,y:80,width:b.width,height:b.height});
 }
+/**
+ * 按配置里的尺寸重设小窗。
+ * 以前设置页改了宽高只写进配置，窗口本身没动，必须重启才生效。
+ * 必须走 setBounds（含 x/y）：透明无边框窗只调 setPosition 会让宽高偷偷漂移。
+ *
+ * DPI 量化提醒：setBounds 的请求值会被量化，实际 bounds 可能差 1~2px。
+ * 配置里存的永远是请求值（可复现），实际值只用于显示。
+ */
+function applyOverlaySize() {
+  if (!overlayWindow || overlayWindow.isDestroyed()) return null;
+  const b = overlayWindow.getBounds();
+  const w = config.overlay.width, h = config.overlay.height;
+  if (b.width === w && b.height === h) return b;
+  overlayWindow.setBounds({ x: b.x, y: b.y, width: w, height: h });
+  clampOverlay();
+  const now = overlayWindow.getBounds();
+  state.patch({ overlay: { x: now.x, y: now.y } });
+  return now;
+}
 function saveConfig(patch={}) {
   const next=structuredClone(config);
   for(const [k,v] of Object.entries(patch)) {
@@ -126,7 +146,7 @@ function saveConfig(patch={}) {
   }
   config=new ConfigStore(paths.config).save(next);
   if(!apiKey&&config.api.keyEncrypted) { try { apiKey=secrets.decrypt(config.api.keyEncrypted); } catch(e) { logger.error('secrets','decrypt_failed',{error:e.message}); } }
-  registerHotkeys(); syncVoiceRuntime(); emitState(); return publicConfig();
+  registerHotkeys(); syncVoiceRuntime(); applyOverlaySize(); emitState(); return publicConfig();
 }
 function configureWindows() {
   const common={ contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true };
@@ -254,6 +274,31 @@ else {
         return ask.submit({mode:p.mode,text:p.text});
       },'ask:cancel':()=>ask.cancel(),
       'overlay:get-bounds':()=>overlayWindow.getBounds(),
+      'overlay:set-size':p=>{
+        // 设置页滑条的实时预览：立刻改窗口尺寸，用户马上能看到效果。
+        //
+        // 注意 DPI 量化：Windows 缩放不是 100% 时，setBounds 的请求值会被
+        // 量化到物理像素，实际 bounds 可能比请求值大 1~2px。这个量化是
+        // 「按请求值 → 实际值」的稳定映射（同样的请求值永远得到同样的实际值），
+        // 反过来把实际值再喂回去会累积漂移。所以：
+        //   requested = 用户要的尺寸（存配置、可复现）；
+        //   actual    = 屏幕上真实的尺寸（给 UI 显示）。
+        const size=overlaySizeForWidth(p?.width);
+        if(!overlayWindow) return {...size,requested:{...size},actual:{...size}};
+        const b=overlayWindow.getBounds();
+        overlayWindow.setBounds({x:b.x,y:b.y,width:size.width,height:size.height});
+        clampOverlay();
+        const now=overlayWindow.getBounds();
+        state.patch({overlay:{x:now.x,y:now.y}});
+        return {width:now.width,height:now.height,x:now.x,y:now.y,requested:{...size},actual:{width:now.width,height:now.height}};
+      },
+      'overlay:preview-info':()=>{
+        // 供设置页画「桌宠相对屏幕大小」的示意图
+        const d=screen.getPrimaryDisplay();
+        const b=overlayWindow?overlayWindow.getBounds():{x:d.bounds.x,y:d.bounds.y,width:config.overlay.width,height:config.overlay.height};
+        return {screen:{x:d.bounds.x,y:d.bounds.y,width:d.bounds.width,height:d.bounds.height},overlay:b,
+          requested:{width:config.overlay.width,height:config.overlay.height}};
+      },
       'overlay:set-position':p=>{const x=Math.round(p.x),y=Math.round(p.y);overlayWindow.setBounds({x,y,width:config.overlay.width,height:config.overlay.height});state.patch({overlay:{x,y}});},
       'overlay:set-visible':p=>{p?.visible===false?overlayWindow.hide():overlayWindow.show();state.patch({overlay:{visible:p?.visible!==false}});},
       'overlay:set-hit-rects':p=>{if(!p||typeof p!=='object')throw new Error('命中区域无效');overlayHitRects={pet:p.pet||null,askbar:p.askbar||null};syncOverlayMouse();},

@@ -68,11 +68,34 @@ powershell -ExecutionPolicy Bypass -File tools/setup.ps1
 
 如果某个设备确实有信号，把它填进「麦克风设备」（填设备序号或名称片段，例如 `6` 或 `G733`）即可指定采集设备。设备端点静音时，Windows 端点本身不会反映出来，只能靠这两个按钮实测。
 
+### 桌宠大小与界面布局
+
+设置页「小窗与高级」区：
+
+- **桌宠大小滑条**：宽高比固定为 340:360，高度由宽度自动推导（240~1100 px）。拖动滑条**桌宠立刻变大变小**，点「保存设置」后持久化，**不需要重启软件**。
+- **当前尺寸**：显示的是屏幕上真实生效的像素尺寸。
+- **相对屏幕示意**：蓝框是小窗范围，红色虚线框是桌宠人物，斜纹处表示小窗有一部分超出了屏幕。
+
+> DPI 提醒：Windows 缩放不是 100% 时，系统会把请求的像素尺寸量化到物理像素，实际窗口可能比设定值大 1~2 像素。程序内部保存的是设定值（可复现，重启后不会漂移），界面上显示的是实际值。
+
+状态标签（「正在说」「思考中」等）和气泡会自动贴在人物头顶上方，并跟着小窗尺寸一起缩放。
+
 ## 验证
 
 ```powershell
 npm test
 powershell -ExecutionPolicy Bypass -File scripts/win-meta.ps1
+```
+
+界面相关的实测工具（开发用，需先启动应用）：
+
+```powershell
+# 动画接触印相：把每段动画铺成一张图，红线=包围盒顶、绿线=实心头顶
+npx electron scripts/contact-sheet.mjs
+# 小窗布局核对：打印标签与人物的几何关系并截图
+npx electron scripts/shoot-overlay.mjs 340 360 tmp/overlay.png
+# 尺寸功能端到端验证（需先带 --remote-debugging-port=9224 启动应用）
+node scripts/verify-size.mjs
 ```
 
 打包：
@@ -84,6 +107,8 @@ powershell -ExecutionPolicy Bypass -File tools/pack.ps1
 ## 常见问题
 
 - **按住 Caps Lock 提示「没有识别到有效语音」**：先点设置页「录 2 秒测试」。若报"几乎没有声音"，说明是麦克风侧的问题（设备静音 / 选错端点 / 麦克风没插好），用「扫描所有输入设备」找一个有信号的设备填进「麦克风设备」即可；软件侧无需改动。
+- **「正在说」标签离人物很远**：标签位置是按动画素材实测的头顶坐标算的，跟着小窗尺寸同步缩放。如果仍觉得偏，多半是换了新素材——用 `npx electron scripts/measure-animations.mjs` 重新测一遍，把输出粘回 `ui/overlay/overlay.js` 的 `PET_BOX`。
+- **小窗尺寸改了没反应**：确认改的是「桌宠大小」滑条并点了「保存设置」；老版本设置页里的宽高两个输入框已合并成滑条，宽高比固定由程序推导。
 - **`npm` 提示"无法识别为 cmdlet/命令"**：本机没装 Node.js，或装完没重开终端。按「环境要求」装 Node.js LTS 后重开 PowerShell。
 - **`Electron failed to install correctly`**：Electron 二进制没下载下来。删掉 `node_modules\electron` 目录，设好上面的镜像后重新 `npm install`；或执行 `node node_modules\electron\install.js` 单独补下载。
 - **`npm audit` 报一堆漏洞**：都在 devDependencies（electron-builder 依赖链）里，不影响本地运行。不要跑 `npm audit fix --force`，它会升级 Electron 大版本。

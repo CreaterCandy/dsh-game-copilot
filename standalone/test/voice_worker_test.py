@@ -183,5 +183,131 @@ class VoiceWorkerStartTest(unittest.TestCase):
         self.assertTrue(result["accepted"])
 
 
+class FakeDevice:
+    """模拟 sounddevice.query_devices() 返回的设备描述。"""
+
+    def __init__(self, name="麦克风", channels=1, rate=48000.0):
+        self._info = {
+            "name": name,
+            "max_input_channels": channels,
+            "max_output_channels": 0,
+            "default_samplerate": rate,
+        }
+
+    def get(self, key, default=None):
+        return self._info.get(key, default)
+
+
+class FakeSd:
+    """可控的 sounddevice 替身：能指定采集到的电平。"""
+
+    def __init__(self, level=0.5, devices=None):
+        self.level = level
+        self._devices = devices if devices is not None else [
+            FakeDevice("扬声器", channels=0),
+            FakeDevice("麦克风 A"),
+        ]
+        self.opened = []
+
+    def query_devices(self, index=None, kind=None):
+        # sounddevice 的两种用法：不带参数列全部，带 index 取单个。
+        if index is None:
+            return self._devices
+        if not isinstance(index, int) or index < 0 or index >= len(self._devices):
+            raise ValueError("invalid device index")
+        device = self._devices[index]
+        if kind == "input" and int(device.get("max_input_channels", 0)) <= 0:
+            raise ValueError("not an input device")
+        return device
+
+    def InputStream(self, **kwargs):  # noqa: N802 - 对齐 sounddevice 的 API 名
+        self.opened.append(kwargs)
+        sd = self
+
+        class Stream:
+            def start(self):
+                value = int(sd.level * 32767)
+                payload = value.to_bytes(2, "little", signed=True) * 1024
+                kwargs["callback"](FakeChunk(payload), 1024, None, None)
+
+            def stop(self):
+                pass
+
+            def close(self):
+                pass
+
+        return Stream()
+
+
+class VoiceWorkerMicTest(unittest.TestCase):
+    def test_mic_test_reports_level_and_flags_silence(self):
+        worker = build_worker()
+        worker.config["inputDevice"] = ""
+        with mock.patch.object(worker_module.importlib, "import_module",
+                               side_effect=lambda name: FakeSd(level=0.5)):
+            result = worker.mic_test({"seconds": 1})
+        self.assertTrue(result["ok"])
+        self.assertGreater(result["peak"], 0.4)
+        self.assertIn("正常", result["message"])
+
+        # 纯静音必须明确提示「几乎没有声音」，而不是报成正常
+        with mock.patch.object(worker_module.importlib, "import_module",
+                               side_effect=lambda name: FakeSd(level=0.0001)):
+            silent = worker.mic_test({"seconds": 1})
+        self.assertLess(silent["peak"], 0.005)
+        self.assertIn("几乎没有声音", silent["message"])
+
+    def test_mic_test_uses_configured_input_device(self):
+        worker = build_worker()
+        worker.config["inputDevice"] = "1"
+        sd = FakeSd(level=0.5)
+        with mock.patch.object(worker_module.importlib, "import_module",
+                               side_effect=lambda name: sd):
+            worker.mic_test({"seconds": 1})
+        self.assertEqual(sd.opened[-1].get("device"), 1)
+
+    def test_mic_test_falls_back_to_default_when_device_unknown(self):
+        worker = build_worker()
+        worker.config["inputDevice"] = "99"
+        sd = FakeSd(level=0.5)
+        with mock.patch.object(worker_module.importlib, "import_module",
+                               side_effect=lambda name: sd):
+            worker.mic_test({"seconds": 1})
+        # 指定设备无效时应退回系统默认，而不是直接报错
+        self.assertIsNone(sd.opened[-1].get("device"))
+
+    def test_mic_devices_lists_inputs_and_skips_outputs(self):
+        worker = build_worker()
+        sd = FakeSd(level=0.2, devices=[
+            FakeDevice("扬声器", channels=0),
+            FakeDevice("麦克风 A"),
+            FakeDevice("麦克风 B"),
+        ])
+        with mock.patch.object(worker_module.importlib, "import_module",
+                               side_effect=lambda name: sd):
+            result = worker.mic_devices({})
+        names = [d["name"] for d in result["devices"]]
+        self.assertEqual(names, ["麦克风 A", "麦克风 B"])
+        for entry in result["devices"]:
+            self.assertIsNone(entry["error"])
+            self.assertIsNotNone(entry["peak"])
+
+    def test_warmup_reports_devices_and_fails_loudly(self):
+        worker = build_worker()
+        sd = FakeSd()
+        with mock.patch.object(worker_module.importlib, "import_module",
+                               side_effect=lambda name: sd):
+            result = worker.warmup({})
+        self.assertTrue(result.get("ok"))
+        self.assertEqual(result.get("deviceCount"), 2)
+
+        def boom(name):
+            raise ImportError(name)
+
+        with mock.patch.object(worker_module.importlib, "import_module", side_effect=boom):
+            with self.assertRaises(worker_module.WorkerError):
+                worker.warmup({})
+
+
 if __name__ == "__main__":
     unittest.main()

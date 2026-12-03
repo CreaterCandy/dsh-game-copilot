@@ -9,6 +9,8 @@ contextBridge.exposeInMainWorld('copilot', {
   micTest: seconds => ipcRenderer.invoke('mic:test', { seconds }),
   micDevices: () => ipcRenderer.invoke('mic:devices'),
   getLogs: tail => ipcRenderer.invoke('logs:get', { tail }),
+  setOverlaySize: width => ipcRenderer.invoke('overlay:set-size', { width }),
+  previewInfo: () => ipcRenderer.invoke('overlay:preview-info'),
   quit: () => ipcRenderer.invoke('app:quit'),
   onState: cb => { const fn = (_e, s) => cb(s); ipcRenderer.on('state:changed', fn); return () => ipcRenderer.removeListener('state:changed', fn); },
   onStatus: cb => { const fn = (_e, s) => cb(s); ipcRenderer.on('settings:status', fn); return () => ipcRenderer.removeListener('settings:status', fn); },

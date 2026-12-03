@@ -10,6 +10,7 @@ const validators = {
   'overlay:set-hit-rects': p => isObj(p) && ['pet', 'askbar'].every(k => p[k] === null || (isObj(p[k]) && ['x','y','w','h'].every(n => Number.isFinite(p[k][n])))),
   'overlay:set-dragging': p => isObj(p) && typeof p.active === 'boolean',
   'auto:set-paused': p => isObj(p) && (p.minutes === 0 || (Number.isInteger(p.minutes) && p.minutes > 0 && p.minutes <= 1440)),
+  'overlay:set-size': p => isObj(p) && Number.isFinite(p.width) && p.width >= 240 && p.width <= 1100,
   'tts:preview': p => p === undefined || isObj(p),
   'logs:get': p => p === undefined || (isObj(p) && Number.isInteger(p.tail) && p.tail > 0 && p.tail <= 1000),
 };

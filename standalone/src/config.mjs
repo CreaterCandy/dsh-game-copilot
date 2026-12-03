@@ -1,3 +1,15 @@
+// 小窗宽高比固定：高度由宽度推导。
+// 之前宽高各自独立，用户填 500×500 时气泡被压扁、人物大小又写死不跟随，
+// 于是「调了不生效」和「标签离人物很远」两个问题叠在一起。
+export const OVERLAY_BASE = { width: 340, height: 360 };
+export const OVERLAY_MIN_WIDTH = 240;
+export const OVERLAY_MAX_WIDTH = 1100;
+
+export function overlaySizeForWidth(width) {
+  const w = Math.min(OVERLAY_MAX_WIDTH, Math.max(OVERLAY_MIN_WIDTH, Math.round(Number(width) || OVERLAY_BASE.width)));
+  return { width: w, height: Math.round(w * OVERLAY_BASE.height / OVERLAY_BASE.width) };
+}
+
 export const DEFAULTS = {
   schemaVersion: 1,
   api: { baseURL: 'https://api.openai.com/v1', model: 'gpt-4o-mini', vision: true, maxTokens: 512, timeoutSec: 60, imageFormat: 'image_url', keyEncrypted: '' },
@@ -5,7 +17,7 @@ export const DEFAULTS = {
   hotkeys: { clipboardAsk: 'alt+v', typeAsk: 'alt+x', toggleOverlay: 'ctrl+alt+h' },
   voice: { enabled: true, backend: 'auto', voice: 'Xiaoxiao', rate: 1.0, asrModel: 'small', maxRecordSec: 60, inputDevice: '' },
   auto: { enabled: true, consent: false, intervalSec: 60, idleSec: 5, anyWindow: false, games: [], maxPerHour: 60 },
-  overlay: { width: 340, height: 360 },
+  overlay: { width: OVERLAY_BASE.width, height: OVERLAY_BASE.height },
   memory: { limit: 3 },
 };
 
@@ -31,9 +43,18 @@ function normalizeVoice(config) {
   return config;
 }
 
+// 宽高比固定：只认宽度，高度一律按基准比例推导。
+// 旧存档里可能是 500×500 这类任意比例，这里统一收敛，不当成非法配置。
+function normalizeOverlay(config) {
+  const size = overlaySizeForWidth(config.overlay?.width);
+  config.overlay.width = size.width;
+  config.overlay.height = size.height;
+  return config;
+}
+
 export function validateConfig(input) {
   const errors = [];
-  const c = normalizeVoice(deepMerge(DEFAULTS, input));
+  const c = normalizeOverlay(normalizeVoice(deepMerge(DEFAULTS, input)));
   if (c.schemaVersion !== 1) errors.push('schemaVersion 必须为 1');
   if (!str(c.api.baseURL, 2048) || !/^https?:\/\//i.test(c.api.baseURL)) errors.push('API baseURL 无效');
   if (!str(c.api.model, 200) || !c.api.model.trim()) errors.push('模型名不能为空');
@@ -55,7 +76,7 @@ export function validateConfig(input) {
   if (!finite(c.auto.idleSec, 0, 300)) errors.push('空闲阈值越界');
   if (!Number.isInteger(c.auto.maxPerHour) || !finite(c.auto.maxPerHour, 1, 1000)) errors.push('每小时上限越界');
   if (!Array.isArray(c.auto.games) || c.auto.games.length > 100 || c.auto.games.some(x => !str(x, 200))) errors.push('窗口白名单无效');
-  if (!Number.isInteger(c.overlay.width) || !finite(c.overlay.width, 240, 1200)) errors.push('小窗宽度越界');
+  if (!Number.isInteger(c.overlay.width) || !finite(c.overlay.width, OVERLAY_MIN_WIDTH, OVERLAY_MAX_WIDTH)) errors.push('小窗宽度越界');
   if (!Number.isInteger(c.overlay.height) || !finite(c.overlay.height, 180, 1200)) errors.push('小窗高度越界');
   if (!Number.isInteger(c.memory.limit) || !finite(c.memory.limit, 0, 20)) errors.push('记忆轮数越界');
   return { ok: errors.length === 0, errors, config: c };

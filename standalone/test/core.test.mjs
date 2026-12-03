@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULTS, validateConfig, deepMerge } from '../src/config.mjs';
+import { DEFAULTS, validateConfig, deepMerge, overlaySizeForWidth, OVERLAY_BASE, OVERLAY_MIN_WIDTH, OVERLAY_MAX_WIDTH } from '../src/config.mjs';
 import { ConfigStore } from '../src/config-store.mjs';
 import { StateStore } from '../src/state.mjs';
 import { SecretStore } from '../src/secrets.mjs';
@@ -102,4 +102,32 @@ test('自动发言隐私门禁', async () => {
   const meta=await capture.meta(); assert.equal(auto.canRun(meta),null);
   cfg.auto.consent=false; assert.match(auto.canRun(meta),/隐私/);
   cfg.auto.consent=true; cfg.auto.games=[]; assert.match(auto.canRun(meta),/为空/);
+});
+test('小窗宽高比固定：高度由宽度推导并夹在合法范围', () => {
+  const base = overlaySizeForWidth(OVERLAY_BASE.width);
+  assert.deepEqual(base, { width: 340, height: 360 });
+  // 宽度变化时高度按基准比例 340:360 推导，不允许独立乱填
+  const big = overlaySizeForWidth(680);
+  assert.deepEqual(big, { width: 680, height: 720 });
+  // 越界夹紧
+  assert.equal(overlaySizeForWidth(10).width, OVERLAY_MIN_WIDTH);
+  assert.equal(overlaySizeForWidth(99999).width, OVERLAY_MAX_WIDTH);
+  // 非法输入回落到基准宽度，不抛异常
+  assert.equal(overlaySizeForWidth(NaN).width, OVERLAY_BASE.width);
+  assert.equal(overlaySizeForWidth(undefined).width, OVERLAY_BASE.width);
+  // 高度同样受最小宽度对应的比例约束
+  assert.equal(overlaySizeForWidth(OVERLAY_MIN_WIDTH).height,
+    Math.round(OVERLAY_MIN_WIDTH * OVERLAY_BASE.height / OVERLAY_BASE.width));
+});
+test('旧存档里任意宽高比会被归一化，不判配置损坏', () => {
+  const c = deepMerge(DEFAULTS, { overlay: { width: 500, height: 500 } });
+  const result = validateConfig(c);
+  assert.equal(result.ok, true);
+  assert.equal(result.config.overlay.width, 500);
+  assert.equal(result.config.overlay.height, Math.round(500 * OVERLAY_BASE.height / OVERLAY_BASE.width));
+  // 宽度缺失/非法时回落到基准尺寸
+  const bad = validateConfig(deepMerge(DEFAULTS, { overlay: { width: 0, height: 0 } }));
+  assert.equal(bad.ok, true);
+  assert.equal(bad.config.overlay.width, OVERLAY_BASE.width);
+  assert.equal(bad.config.overlay.height, OVERLAY_BASE.height);
 });
