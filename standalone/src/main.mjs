@@ -197,7 +197,18 @@ function setupVoice() {
   helpers.voice.on('message',msg=>{
     if(msg.type==='voice.recording'){voiceActive=true;voicePending=false;emitState({voiceStatus:'recording'});}
     if(msg.type==='voice.transcript'){const text=msg.payload?.text||'';if(text)ask.submit({mode:'voice',text}).catch(()=>{});else emitState({voiceStatus:'idle',bubble:'没有识别到语音内容',bubbleKind:'info'});}
-    if(msg.type==='voice.error'){voiceActive=false;voicePending=false;emitState({voiceStatus:'idle',bubble:msg.payload?.message||'语音错误',bubbleKind:'error'});}
+    if(msg.type==='voice.error'){
+      voiceActive=false;voicePending=false;
+      // 「没听到声音」和「识别不出内容」是两种完全不同的问题，
+      // 混成一句「没有识别到有效语音」会让用户没法排查。
+      const code=msg.payload?.code||'';
+      const hint = code==='no_speech_signal'
+        ? '没听到声音：录音期间没检测到人声。请对着麦克风说话，并检查 Windows 输入设备是否静音、输入音量是否太低。'
+        : (code==='empty_transcript'
+          ? '识别不出内容：收到了声音但没认出文字，请说得清楚一点再试一次。'
+          : (msg.payload?.message||'语音错误'));
+      emitState({voiceStatus:'idle',bubble:hint,bubbleKind:'error'});
+    }
     // 按下后很快松手、或录音线程还没起来就松手，都会走这条取消分支。
     // 主进程必须接住它，否则界面会永远停在「识别中」。
     if(msg.type==='voice.cancelled'){voiceActive=false;voicePending=false;emitState({voiceStatus:'idle'});}

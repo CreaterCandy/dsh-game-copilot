@@ -151,8 +151,51 @@ function status(msg, error=false) { $('status').textContent=msg; $('status').sty
 $('save').onclick=async()=>{ status('保存中…'); try { fill(await copilot.setConfig(collect())); await syncSizeUi(); status('已保存'); } catch(e) { status(e.message,true); } };
 $('testApi').onclick=async()=>{ $('apiResult').textContent='测试中…'; try { const r=await copilot.testApi(); $('apiResult').textContent=`连接成功 · ${r.model} · ${r.sample}`; } catch(e) { $('apiResult').textContent=e.message; } };
 $('previewTts').onclick=async()=>{ try { await copilot.previewTts(); status('试听已播放'); } catch(e) { status(e.message,true); } };
-$('micTest').onclick=async()=>{ $('micHint').textContent='正在录音 2 秒，请对着麦克风说话…'; try { const r=await copilot.micTest(2); $('micHint').textContent=r.message||('峰值 '+(r.peak*100).toFixed(2)+'%'); } catch(e) { $('micHint').textContent='自检失败：'+e.message; } };
-$('micScan').onclick=async()=>{ $('micHint').textContent='正在逐个测试输入设备（约 3 秒）…'; try { const r=await copilot.micDevices(); const list=(r.devices||[]).map(d=>{ const p=d.peak==null?'不可用':(d.peak*100).toFixed(3)+'%'; return '['+d.index+'] '+d.name+' → '+p+(d.error?'（'+d.error+'）':''); }); $('micHint').textContent=list.length?('共 '+list.length+' 个输入设备：\n'+list.join('\n')+'\n峰值高于 0.5% 的设备才可能是可用的麦克风。'):'没有找到任何输入设备'; } catch(e) { $('micHint').textContent='扫描失败：'+e.message; } };
+// 麦克风电平包络柱状图：说话时能直接看到某格跳起来，
+// 这样「没声音」就能立刻区分成「设备坏了」还是「我没说话」。
+function drawLevels(levels) {
+  const box = $('micLevels');
+  if (!box) return;
+  box.classList.toggle('empty', !levels || !levels.length);
+  box.innerHTML = '';
+  const arr = levels || [];
+  const top = Math.max(0.02, ...arr);
+  for (const v of arr) {
+    const bar = document.createElement('i');
+    const h = Math.max(2, Math.round((v / top) * 40));
+    bar.style.height = h + 'px';
+    // 峰值低于底噪阈值（0.5%）的一律标灰：那条只是设备底噪，不是人声
+    if (v < 0.005) bar.classList.add('idle');
+    box.appendChild(bar);
+  }
+}
+$('micTest').onclick=async()=>{
+  $('micLevels').classList.add('empty'); $('micLevels').innerHTML='';
+  $('micHint').innerHTML='<b>正在录音 5 秒，请对着麦克风说话…</b>';
+  try {
+    const r = await copilot.micTest(5);
+    drawLevels(r.levels);
+    const rate = r.sampleRate ? ` · 采样率 ${r.sampleRate}Hz` : '';
+    $('micHint').textContent = (r.message || ('峰值 ' + (r.peak*100).toFixed(2) + '%')) + rate;
+  } catch(e) { $('micHint').textContent='自检失败：'+e.message; }
+};
+$('micScan').onclick=async()=>{
+  $('micHint').textContent='正在逐个测试输入设备（约 5 秒）…';
+  try {
+    const r = await copilot.micDevices();
+    const list = (r.devices||[]).map(d=>{
+      const p = d.peak==null ? '不可用' : (d.peak*100).toFixed(3)+'%';
+      const mark = d.isDefault ? ' ★系统默认' : '';
+      const err = d.error ? '（'+d.error+'）' : '';
+      const rate = d.rate ? ' @'+d.rate+'Hz' : '';
+      return '['+d.index+'] '+d.name+mark+' → '+p+rate+err;
+    });
+    $('micHint').textContent = list.length
+      ? ('共 '+list.length+' 个输入设备：\n'+list.join('\n')+'\n★ 是 Windows 当前默认输入设备；峰值高于 0.5% 才算真正收到人声。')
+      : '没有找到任何输入设备';
+  } catch(e) { $('micHint').textContent='扫描失败：'+e.message; }
+};
+
 $('pauseAuto').onclick=async()=>{ await copilot.setAutoPaused(15); renderState(await copilot.getState()); };
 $('resumeAuto').onclick=async()=>{ await copilot.setAutoPaused(0); renderState(await copilot.getState()); };
 $('getLogs').onclick=async()=>{ $('logs').textContent=(await copilot.getLogs(200)).join('\n'); };

@@ -21,10 +21,85 @@ from pathlib import Path
 MAX_LINE = 8 * 1024 * 1024
 SAMPLE_RATE = 16000
 MODEL_IDLE_SEC = 600
+# 判定「没有收到人声」的峰值阈值。
+# 实测本机麦克风底噪恰好是 1 个 int16 最低位（0.0031%），
+# 正常说话能到 2.75%。取 0.5%（0.005）作分界：
+#   0 < peak < 0.5%  = 设备链路是通的（底噪有微弱抖动，不是全零），只是没人说话；
+#   peak == 0        = 设备/驱动层真的没数据，走 empty_audio 分支。
+SILENCE_PEAK = 0.005
 
 
 def now_ms() -> int:
     return time.time_ns() // 1_000_000
+
+
+def resample_to_16k(samples, src_rate: int):
+    """把采样率不是 16k 的音频线性插值重采样到 16k。
+
+    faster-whisper 要求 16k 才能正常工作，而有些 Windows 端点只肯用
+    自己的原生率采集。没有 scipy，用 numpy 线性插值：对 16k~48k 的
+    语音识别精度足够（faster-whisper 内部还会做 mel 滤波）。
+
+    numpy 不可用时退回标准库做线性插值，保证不因缺依赖整个链路崩掉。
+    """
+    if src_rate == SAMPLE_RATE or src_rate <= 0:
+        return samples
+    duration = len(samples) / float(src_rate)
+    out_len = max(1, int(round(duration * SAMPLE_RATE)))
+    try:
+        import numpy as np
+        x_old = np.arange(len(samples), dtype=np.float64)
+        x_new = np.linspace(0, max(0, len(samples) - 1), out_len, dtype=np.float64)
+        return np.interp(x_new, x_old, samples).astype(np.float32)
+    except Exception as exc:
+        log("resample_numpy_unavailable", error=repr(exc)[:120])
+        return _resample_linear_py(samples, out_len)
+
+
+def _resample_linear_py(samples, out_len: int):
+    """纯 Python 线性插值重采样（numpy 不可用时的兜底）。"""
+    total = len(samples)
+    if total == 0:
+        return samples
+    result = []
+    for i in range(out_len):
+        pos = i * (total - 1) / max(1, out_len - 1) if out_len > 1 else 0.0
+        lo = int(pos)
+        hi = min(total - 1, lo + 1)
+        frac = pos - lo
+        result.append(samples[lo] * (1.0 - frac) + samples[hi] * frac)
+    return result
+
+
+def _peak_of(audio) -> float:
+    """取音频峰值，兼容 numpy 数组和普通列表。"""
+    if audio is None or len(audio) == 0:
+        return 0.0
+    try:
+        return float(abs(audio).max())
+    except (AttributeError, TypeError):
+        return float(max(abs(float(v)) for v in audio))
+
+
+def _level_envelope(samples, rate: int, buckets: int = 16) -> list[float]:
+    """把音频切成若干段，返回每段的峰值。
+
+    自检时把这段画成小柱状图，用户说话时能直接看到某一格跳起来，
+    就知道自己有没有对准麦克风——这比一个笼统的「没有声音」有用得多。
+    """
+    total = len(samples)
+    if total <= 0:
+        return []
+    buckets = max(1, min(buckets, total))
+    step = total // buckets
+    out: list[float] = []
+    for i in range(buckets):
+        chunk = samples[i * step:(i + 1) * step] if i < buckets - 1 else samples[i * step:]
+        if not chunk:
+            out.append(0.0)
+            continue
+        out.append(round(max(abs(v) for v in chunk) / 32768.0, 6))
+    return out
 
 
 def log(event: str, **fields) -> None:
@@ -361,6 +436,7 @@ class VoiceWorker:
                 wav_file.setsampwidth(2)
                 wav_file.setframerate(SAMPLE_RATE)
                 frames: list[bytes] = []
+                actual_rate = SAMPLE_RATE
 
                 def callback(indata, frame_count, time_info, status) -> None:
                     if status:
@@ -376,8 +452,12 @@ class VoiceWorker:
                     except Exception as exc:
                         log("record_callback_error", error=repr(exc))
 
-                stream = self._open_input_stream(sd, callback, self.config.get("inputDevice"))
+                stream, actual_rate = self._open_input_stream(sd, callback, self.config.get("inputDevice"))
+                # WAV 头里写实际采样率，ASR 阶段再统一重采样到 16k。
+                wav_file.setframerate(actual_rate)
                 stream.start()
+            except WorkerError:
+                raise
             except Exception as exc:
                 raise WorkerError("mic_unavailable", f"无法启动麦克风：{exc}") from exc
             started = True
@@ -410,6 +490,22 @@ class VoiceWorker:
                     except Exception:
                         pass
                     wav_file = None
+            # 电平用「录音时采集到的原始字节」判断，而不是回读 WAV：
+            # 回读环节一旦出问题（比如写盘失败），信号就丢了，
+            # 那样会被误报成「没听到声音」，掩盖真正的故障。
+            raw_bytes = b"".join(frames)
+            raw_samples = array("h")
+            raw_samples.frombytes(raw_bytes[:len(raw_bytes) - (len(raw_bytes) % 2)])
+            raw_peak = (max(abs(v) for v in raw_samples) / 32768.0) if raw_samples else 0.0
+            if raw_peak <= 0.0:
+                raise WorkerError("empty_audio",
+                                  "没有采集到麦克风数据，请检查输入设备是否被占用")
+            if raw_peak < SILENCE_PEAK:
+                self.event("voice.recording_level", generation=generation, peak=round(raw_peak, 6))
+                raise WorkerError(
+                    "no_speech_signal",
+                    f"没有检测到声音（峰值 {raw_peak * 100:.3f}%）："
+                    "请确认对着麦克风说话，并检查 Windows 输入设备的静音开关与音量")
             if generation != self.record_generation or self.shutdown.is_set():
                 return
             self.record_stop.set()
@@ -424,12 +520,39 @@ class VoiceWorker:
             try:
                 # 自己读 WAV 交给 transcribe：faster-whisper 自带的 av.open 解码
                 # 在 PyAV 19 上会因为 metadata_errors 参数被移除而直接抛 TypeError。
-                # 录音本身就是 16k 单声道 PCM，直接转 numpy 最稳，也省掉一次解码。
-                audio, _rate = sf.read(str(wav_path), dtype="float32", always_2d=False)
+                # 录音本身是单声道 PCM，直接转 numpy 最稳，也省掉一次解码。
+                audio, file_rate = sf.read(str(wav_path), dtype="float32", always_2d=False)
+                # 统一成 numpy 数组：sf.read 正常返回 ndarray，
+                # 但 abs().max() 这类写法对 list 不成立，转一下更稳。
+                # numpy 缺失时退回纯 Python 列表，后面用 abs() 逐元素算峰值。
+                if not hasattr(audio, "max"):
+                    try:
+                        import numpy as np
+                        audio = np.asarray(audio, dtype="float32")
+                    except Exception:
+                        audio = [float(v) for v in audio]
+                # 有些端点只肯用原生率采集（WASAPI 会拒 16k），这里统一重采样到 16k。
+                if int(file_rate) != SAMPLE_RATE:
+                    audio = resample_to_16k(audio, int(file_rate))
+                    log("audio_resampled", fromRate=int(file_rate), toRate=SAMPLE_RATE,
+                        samples=len(audio))
+                # 录音阶段已经查过电平了，这里只做兜底：
+                # 万一重采样把信号抹平了，也不要让用户去面对
+                # 「没有识别到有效语音」这种没法排查的提示。
+                peak = _peak_of(audio)
+                if peak < SILENCE_PEAK / 2:
+                    self.event("voice.recording_level", generation=generation,
+                               peak=round(peak, 6), sampleRate=int(file_rate))
+                    raise WorkerError(
+                        "no_speech_signal",
+                        f"没有检测到声音（峰值 {peak * 100:.2f}%）："
+                        "请确认对着麦克风说话，并检查 Windows 输入设备的静音开关与音量")
                 segments, info = model.transcribe(
                     audio, language=str(self.config["language"] or None),
                     beam_size=5, vad_filter=True, condition_on_previous_text=False)
                 text = "".join(segment.text for segment in segments).strip()
+            except WorkerError:
+                raise
             except Exception as exc:
                 raise WorkerError("asr_failed", f"语音识别失败：{exc}") from exc
             self.model_last_idle = time.monotonic()
@@ -451,6 +574,10 @@ class VoiceWorker:
                 self.event("voice.error", code=exc.code, message=str(exc), generation=generation)
                 if exc.code in {"mic_unavailable", "record_dependency_missing", "record_failed"}:
                     self.player.enqueue(str(self._sound_path("error")), "sound", generation)
+                elif exc.code == "no_speech_signal":
+                    # 「没听到声音」不是设备故障，播「完成」音让用户知道流程走完了，
+                    # 不响错误音（错误音会让人误以为软件坏了）。
+                    self.player.enqueue(str(self._sound_path("complete")), "sound", generation)
         except Exception as exc:
             log("record_unexpected_error", error=repr(exc), traceback=traceback.format_exc(limit=5))
             if generation == self.record_generation:
@@ -574,32 +701,85 @@ class VoiceWorker:
                 return None
         try:
             wanted = str(device).strip().lower()
+            hits = []
             for i, info in enumerate(sd.query_devices()):
                 if info.get("max_input_channels", 0) > 0 and wanted in str(info.get("name", "")).lower():
-                    return i
+                    hits.append((i, info))
+            if hits:
+                # 同一个物理麦克风会在多个 Host API 下重复出现（MME/WASAPI/DirectSound），
+                # 实测「G733」能命中 3 个。必须挑一个真正能用的：
+                # 优先原生率就是 16k 的（省掉重采样、延迟最低），
+                # 其次挑 channels 最少的（立体声端点的左右声道可能是不同的源）。
+                hits.sort(key=lambda pair: (
+                    0 if int(pair[1].get("default_samplerate") or 0) == SAMPLE_RATE else 1,
+                    int(pair[1].get("max_input_channels") or 0),
+                    pair[0],
+                ))
+                if len(hits) > 1:
+                    log("input_device_name_matched_multiple",
+                        wanted=wanted, picked=hits[0][0],
+                        candidates=[h[0] for h in hits])
+                return hits[0][0]
         except Exception:
             pass
         return None
 
     def _open_input_stream(self, sd, callback, device=None):
-        kwargs = {"samplerate": SAMPLE_RATE, "blocksize": 1024, "dtype": "int16",
-                  "channels": 1, "callback": callback}
+        """打开输入流，返回 (stream, actual_rate)。
+
+        采样率不能写死 16k：Windows 的 WASAPI 端点只接受自己的原生率
+        （实测 G733 的 WASAPI 端点报 "Invalid sample rate"），
+        直接抛错会让整个语音功能不可用。所以策略是：
+          ① 先按 ASR 需要的 16k 试（大多数端点支持，且省掉重采样）；
+          ② 失败就用该端点的原生率打开，采完在软件里重采样到 16k。
+        """
         resolved = self._resolve_input_device(sd, device)
+        kwargs = {"blocksize": 1024, "dtype": "int16",
+                  "channels": 1, "callback": callback}
         if resolved is not None:
             kwargs["device"] = resolved
-        return sd.InputStream(**kwargs)
+        last_error: Exception | None = None
+        for rate in (SAMPLE_RATE, self._native_rate(sd, resolved)):
+            if not rate:
+                continue
+            try:
+                return sd.InputStream(samplerate=rate, **kwargs), rate
+            except Exception as exc:
+                last_error = exc
+                log("input_stream_rate_fallback", rate=rate, error=str(exc)[:120])
+        raise WorkerError("mic_unavailable", f"无法启动麦克风：{last_error}")
+
+    @staticmethod
+    def _native_rate(sd, device) -> int:
+        """取该端点的原生采样率（拿不到就回 0，表示没有备选）。
+
+        device 为 None 表示走系统默认输入设备，这时要查默认设备自己的
+        原生率——否则 16k 打开失败后就没有备选可退，语音功能直接不可用。
+        """
+        try:
+            index = device
+            if index is None:
+                index = int(sd.default.device[0])
+            info = sd.query_devices(index, "input")
+            return int(info.get("default_samplerate") or 0)
+        except Exception:
+            return 0
 
     def mic_test(self, params: dict) -> dict:
         """麦克风自检：走和正式录音完全一样的采集链路，回读电平。
 
-        用来区分「代码没采到声音」和「麦克风本身没声音」——
-        Windows 里静音或选错输入设备时，采集到的是接近 -90dB 的纯静音。
+        关键在于分清三种情况，不能一律报「没有声音」：
+          ① 全零          → 设备/驱动层没数据（端点被占用、驱动异常）
+          ② 只有底噪      → 链路是通的，只是这 2 秒没人说话（底噪实测约 0.003%）
+          ③ 有明显起伏    → 麦克风正常工作
+        所以除了峰值，还要返回按时间分段的电平包络：用户说话时能看到
+        某一格跳起来，才知道自己到底有没有对着麦克风。
         """
         try:
             seconds = float(params.get("seconds", 2.0))
         except (TypeError, ValueError):
             seconds = 2.0
-        seconds = max(0.5, min(5.0, seconds))
+        seconds = max(0.5, min(10.0, seconds))
         try:
             sd = importlib.import_module("sounddevice")
         except ImportError as exc:
@@ -610,64 +790,98 @@ class VoiceWorker:
             frames.append(indata.tobytes() if hasattr(indata, "tobytes") else bytes(indata))
 
         try:
-            stream = self._open_input_stream(sd, callback, self.config.get("inputDevice"))
+            stream, actual_rate = self._open_input_stream(sd, callback, self.config.get("inputDevice"))
             stream.start()
             time.sleep(seconds)
             stream.stop()
             stream.close()
+        except WorkerError:
+            raise
         except Exception as exc:
             raise WorkerError("mic_unavailable", f"无法启动麦克风：{exc}") from exc
         raw = b"".join(frames)
         if not raw:
-            return {"ok": False, "peak": 0.0, "rms": 0.0, "bytes": 0,
-                    "message": "没有采集到任何音频数据"}
+            return {"ok": False, "peak": 0.0, "rms": 0.0, "bytes": 0, "levels": [],
+                    "message": "没有采集到任何音频数据：输入设备可能被其他程序占用"}
         samples = array("h")
         samples.frombytes(raw[:len(raw) - (len(raw) % 2)])
         if not samples:
-            return {"ok": False, "peak": 0.0, "rms": 0.0, "bytes": len(raw),
+            return {"ok": False, "peak": 0.0, "rms": 0.0, "bytes": len(raw), "levels": [],
                     "message": "采集到的音频为空"}
         peak = max(abs(v) for v in samples) / 32768.0
         rms = (sum(v * v for v in samples) / len(samples)) ** 0.5 / 32768.0
-        if peak < 0.005:
-            message = f"几乎没有声音（峰值 {peak * 100:.2f}%）：请检查 Windows 里的麦克风静音开关与输入音量，或换一个输入设备"
+        levels = _level_envelope(samples, actual_rate, buckets=16)
+        if peak <= 0.0:
+            message = ("采集到的全是 0：输入端点没有数据。"
+                       "请在「设置 → 系统 → 声音 → 输入」里确认选对了设备，"
+                       "并关闭正在占用麦克风的程序（游戏/语音/录屏）。")
+            ok = False
+        elif peak < SILENCE_PEAK:
+            # 底噪有微弱抖动 = 采集链路是通的，只是没收到人声。
+            message = (f"设备链路正常，但没收到声音（峰值 {peak * 100:.3f}%，"
+                       "只有底噪）：请在录音期间对着麦克风说话，"
+                       "并检查 Windows 输入设备是否静音、输入音量是否太低。")
+            ok = True
         elif peak < 0.03:
-            message = f"声音偏小（峰值 {peak * 100:.2f}%）：说话离麦克风近一点，或调高输入音量"
+            message = (f"声音偏小（峰值 {peak * 100:.2f}%）：说话离麦克风近一点，"
+                       "或把 Windows 的输入音量调高。")
+            ok = True
         else:
             message = f"麦克风正常（峰值 {peak * 100:.1f}%，均方根 {rms * 100:.2f}%）"
-        return {"ok": True, "peak": peak, "rms": rms, "bytes": len(raw),
-                "durationSec": round(len(raw) / 2 / SAMPLE_RATE, 2), "message": message}
+            ok = True
+        return {"ok": ok, "peak": peak, "rms": rms, "bytes": len(raw),
+                "sampleRate": actual_rate, "levels": levels,
+                "durationSec": round(len(raw) / 2 / actual_rate, 2), "message": message}
 
     def mic_devices(self, params: dict) -> dict:
         """列出所有输入设备并逐个实测电平。
 
-        Windows 上「默认麦克风」经常指向一个没有信号的端点，
-        这时必须让用户自己挑一个有声音的设备，而不是猜。
+        必须和正式录音走完全一样的采样策略（16k 优先、失败回退原生率），
+        否则会出现「扫描说这个设备有信号、实际用它录音却打不开」的错位。
+        另外标出哪个是系统默认设备、每个设备属于哪个 Host API，
+        免得用户在十几个重复条目里猜。
         """
         try:
             sd = importlib.import_module("sounddevice")
         except ImportError as exc:
             raise WorkerError("record_dependency_missing", "缺少 sounddevice 依赖") from exc
-        seconds = 0.4
+        try:
+            seconds = float(params.get("seconds", 0.8))
+        except (TypeError, ValueError):
+            seconds = 0.8
+        seconds = max(0.3, min(3.0, seconds))
         devices = []
         try:
             infos = list(sd.query_devices())
         except Exception as exc:
             raise WorkerError("mic_unavailable", f"无法枚举音频设备：{exc}") from exc
+        api_names = {}
+        try:
+            for api in sd.query_hostapis():
+                api_names[int(api.get("index", -1))] = str(api.get("name", ""))
+        except Exception:
+            pass
+        try:
+            default_in = int(sd.default.device[0])
+        except Exception:
+            default_in = -1
         for index, info in enumerate(infos):
             if int(info.get("max_input_channels", 0)) <= 0:
                 continue
-            entry = {"index": index, "name": str(info.get("name", "")), "peak": None, "error": None}
+            entry = {"index": index, "name": str(info.get("name", "")),
+                     "api": api_names.get(int(info.get("hostapi", -1)), ""),
+                     "isDefault": index == default_in,
+                     "nativeRate": int(info.get("default_samplerate") or 0),
+                     "peak": None, "rate": None, "error": None}
             frames = []
 
             def callback(indata, frame_count, time_info, status, sink=frames) -> None:
                 sink.append(indata.tobytes() if hasattr(indata, "tobytes") else bytes(indata))
 
             try:
-                # 扫描用设备自己的原生采样率：有些端点不接受 16kHz，
-                # 用原生率才能测出它到底有没有信号。
-                rate = int(info.get("default_samplerate") or SAMPLE_RATE)
-                stream = sd.InputStream(device=index, samplerate=rate, blocksize=1024,
-                                        dtype="int16", channels=1, callback=callback)
+                # 与正式录音一致：先试 16k，再退到该端点的原生率。
+                stream, rate = self._open_input_stream(sd, callback, str(index))
+                entry["rate"] = rate
                 stream.start()
                 time.sleep(seconds)
                 stream.stop()
@@ -679,7 +893,7 @@ class VoiceWorker:
             except Exception as exc:
                 entry["error"] = str(exc)[:140]
             devices.append(entry)
-        return {"devices": devices}
+        return {"devices": devices, "defaultIndex": default_in}
 
     def warmup(self, params: dict) -> dict:
         """提前把录音依赖 import 进来：首次按键不必等 1~2 秒的 portaudio 加载。"""

@@ -27,9 +27,17 @@ class FakePlayer:
 
 
 class FakeChunk:
-    """模拟 sounddevice 回调拿到的 16 位小端 PCM 块。"""
+    """模拟 sounddevice 回调拿到的 16 位小端 PCM 块。
 
-    def __init__(self, payload=b"\x01\x00" * 1024):
+    默认幅度用 0.1（3277），代表"有人说话"的电平。
+    早先这里用 1 个最低位（底噪），正好被新加的静音检测拦下，
+    会在送进 ASR 之前就报 no_speech_signal——那是正确的行为，
+    但不是这个用例想测的东西。
+    """
+
+    def __init__(self, payload=None):
+        if payload is None:
+            payload = (3277).to_bytes(2, "little", signed=True) * 1024
         self._payload = payload
 
     def tobytes(self):
@@ -91,7 +99,7 @@ def fake_modules():
         # 按 numpy 数组切片会抛 TypeError，那样每帧都写不进音频。
         "sounddevice": types.SimpleNamespace(InputStream=lambda **kwargs: FakeStream(**kwargs)),
         # 真实实现用 soundfile 读回 WAV 交给 transcribe；这里给出同样的接口。
-        "soundfile": types.SimpleNamespace(read=lambda *args, **kwargs: ([0.0] * 160, 16000)),
+        "soundfile": types.SimpleNamespace(read=lambda *args, **kwargs: ([0.1] * 160, 16000)),
     }
 
 
@@ -208,6 +216,13 @@ class FakeSd:
             FakeDevice("麦克风 A"),
         ]
         self.opened = []
+        # sounddevice.default.device = [默认输入, 默认输出]
+        default_in = 0
+        for i, d in enumerate(self._devices):
+            if int(d.get("max_input_channels", 0)) > 0:
+                default_in = i
+                break
+        self.default = types.SimpleNamespace(device=[default_in, 0])
 
     def query_devices(self, index=None, kind=None):
         # sounddevice 的两种用法：不带参数列全部，带 index 取单个。
@@ -239,6 +254,60 @@ class FakeSd:
         return Stream()
 
 
+class VoiceWorkerDevicePickTest(unittest.TestCase):
+    """同一个物理麦克风会在多个 Host API 下重复出现，设备选择必须挑对。"""
+
+    def test_name_match_prefers_native_16k_endpoint(self):
+        # 实测「G733」能命中 3 个端点：MME(44100)、DirectSound(44100)、WASAPI(48000)。
+        # 挑原生率就是 16k 的那个最省事（不用重采样、延迟最低）。
+        worker = build_worker()
+        sd = FakeSd(level=0.5, devices=[
+            FakeDevice("麦克风 (Logitech G733 Gaming Headset)", channels=2, rate=48000.0),
+            FakeDevice("麦克风 (Logitech G733 Gaming Headset)", channels=1, rate=16000.0),
+        ])
+        worker.config["inputDevice"] = "G733"
+        with mock.patch.object(worker_module.importlib, "import_module",
+                               side_effect=lambda name: sd):
+            worker.mic_test({"seconds": 1})
+        self.assertEqual(sd.opened[-1].get("device"), 1)
+
+    def test_name_match_falls_back_to_lowest_channel_count(self):
+        # 没有 16k 端点时，选声道数最少的那个：
+        # 立体声端点的左右声道可能是不同的源。
+        worker = build_worker()
+        sd = FakeSd(level=0.5, devices=[
+            FakeDevice("麦克风 (Logitech G733 Gaming Headset)", channels=2, rate=48000.0),
+            FakeDevice("麦克风 (Logitech G733 Gaming Headset)", channels=1, rate=44100.0),
+        ])
+        worker.config["inputDevice"] = "G733"
+        with mock.patch.object(worker_module.importlib, "import_module",
+                               side_effect=lambda name: sd):
+            worker.mic_test({"seconds": 1})
+        self.assertEqual(sd.opened[-1].get("device"), 1)
+
+    def test_open_stream_falls_back_to_native_rate(self):
+        # 有些端点（WASAPI）只肯用原生率：16k 打开失败时要自动回退，
+        # 而不是直接报 mic_unavailable 让整个语音功能不可用。
+        worker = build_worker()
+
+        class StrictSd(FakeSd):
+            """只接受原生率 48k——模拟 WASAPI 端点拒 16k 的行为。"""
+
+            def InputStream(self, **kwargs):  # noqa: N802
+                if int(kwargs.get("samplerate", 0)) != 48000:
+                    raise Exception("Invalid sample rate")
+                return FakeSd.InputStream(self, **kwargs)
+
+        sd = StrictSd(level=0.5, devices=[
+            FakeDevice("麦克风", channels=1, rate=48000.0),
+        ])
+        with mock.patch.object(worker_module.importlib, "import_module",
+                               side_effect=lambda name: sd):
+            result = worker.mic_test({"seconds": 1})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["sampleRate"], 48000)
+
+
 class VoiceWorkerMicTest(unittest.TestCase):
     def test_mic_test_reports_level_and_flags_silence(self):
         worker = build_worker()
@@ -250,12 +319,26 @@ class VoiceWorkerMicTest(unittest.TestCase):
         self.assertGreater(result["peak"], 0.4)
         self.assertIn("正常", result["message"])
 
-        # 纯静音必须明确提示「几乎没有声音」，而不是报成正常
+        # 只有底噪（没说话）必须说清楚「链路是通的，只是没收到人声」，
+        # 而不是笼统报「几乎没有声音」让用户以为设备坏了。
         with mock.patch.object(worker_module.importlib, "import_module",
                                side_effect=lambda name: FakeSd(level=0.0001)):
             silent = worker.mic_test({"seconds": 1})
         self.assertLess(silent["peak"], 0.005)
-        self.assertIn("几乎没有声音", silent["message"])
+        self.assertTrue(silent["ok"], "只有底噪说明设备链路正常，不该判失败")
+        self.assertIn("没收到声音", silent["message"])
+        self.assertIn("底噪", silent["message"])
+
+    def test_mic_test_reports_levels_envelope(self):
+        # 必须返回按时间分段的电平包络：用户说话时能看到某一格跳起来，
+        # 这是判断「有没有对准麦克风」最直观的方式。
+        worker = build_worker()
+        with mock.patch.object(worker_module.importlib, "import_module",
+                               side_effect=lambda name: FakeSd(level=0.5)):
+            result = worker.mic_test({"seconds": 1})
+        self.assertTrue(result["levels"], "缺少电平包络")
+        self.assertGreater(len(result["levels"]), 4)
+        self.assertGreater(max(result["levels"]), 0.4)
 
     def test_mic_test_uses_configured_input_device(self):
         worker = build_worker()
