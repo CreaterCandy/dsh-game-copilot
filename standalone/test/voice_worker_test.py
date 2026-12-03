@@ -2,6 +2,7 @@ import importlib.util
 import pathlib
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -79,6 +80,8 @@ def build_worker():
     }
     worker.player = FakePlayer()
     worker.tts = None
+    worker.pipeline = None
+    worker.split_for_speech = None
     worker.writer = types.SimpleNamespace(send=lambda message: None)
     worker.events = []
     worker.event = lambda event_type, **payload: worker.events.append((event_type, payload))
@@ -146,7 +149,10 @@ class VoiceWorkerStartTest(unittest.TestCase):
         self.assertEqual([cue[0] for cue in worker.player.cues], ["start", "stop", "complete"])
         # 必须传音频数组而不是文件路径：faster-whisper 走文件路径会用 av.open 解码，
         # 而 PyAV 19 已移除 metadata_errors 参数，会直接抛 TypeError。
-        self.assertIsInstance(fake_model.received, list)
+        # 注意别断言成 list：装了 numpy 的环境里它会被转成 ndarray，
+        # 这里只要求「是能取长度的序列、不是路径字符串」。
+        self.assertNotIsInstance(fake_model.received, (str, bytes))
+        self.assertEqual(len(fake_model.received), 160)
         transcripts = [payload for event_type, payload in events if event_type == "voice.transcript"]
         self.assertEqual(len(transcripts), 1)
         self.assertEqual(transcripts[0]["text"], "测试语音")
@@ -189,6 +195,137 @@ class VoiceWorkerStartTest(unittest.TestCase):
         worker._record = lambda generation, max_sec: None
         result = worker.start_record({})
         self.assertTrue(result["accepted"])
+
+
+class RecordingPlayer:
+    """只记录入队顺序的播放器替身。"""
+
+    def __init__(self):
+        self.items = []
+
+    def enqueue(self, path, kind, generation, keep_existing=False):
+        self.items.append((kind, path))
+        return True
+
+    def stop_all(self):
+        self.items.clear()
+        return 1
+
+
+class FakeTts:
+    """可控制耗时的 TTS 替身，用来制造「后一句先合成完」的局面。"""
+
+    def __init__(self, delays=None, failures=()):
+        self.delays = delays or {}
+        self.failures = set(failures)
+        self.calls = []
+
+    def synthesize(self, text):
+        time.sleep(self.delays.get(text, 0))
+        self.calls.append(text)
+        if text in self.failures:
+            raise RuntimeError("合成失败")
+        return f"/tmp/{text}.wav", "edge"
+
+
+class SpeechPipelineTest(unittest.TestCase):
+    """逐句送来的文字必须按原顺序播出去。
+
+    实测过的坑：并发合成时第 2 句往往先下载完，
+    如果谁先完成谁先播，用户会听到「后一句先响」。
+    """
+
+    def _wait(self, predicate, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_segments_play_in_submission_order(self):
+        tts = FakeTts(delays={"第一句": 0.30, "第二句": 0.02, "第三句": 0.02})
+        player = RecordingPlayer()
+        events = []
+        pipeline = worker_module.SpeechPipeline(tts, player, lambda t, **p: events.append((t, p)))
+        try:
+            for text in ("第一句", "第二句", "第三句"):
+                pipeline.submit(text)
+            self.assertTrue(self._wait(lambda: len(player.items) >= 3),
+                            f"三段没有都入队：{player.items}")
+            self.assertEqual([path for _, path in player.items],
+                             ["/tmp/第一句.wav", "/tmp/第二句.wav", "/tmp/第三句.wav"])
+            # 后两句先合成完，但播放顺序不能乱。
+            self.assertLess(tts.calls.index("第二句"), tts.calls.index("第一句"))
+        finally:
+            pipeline.close()
+
+    def test_failed_segment_does_not_block_the_rest(self):
+        tts = FakeTts(failures={"坏句"})
+        player = RecordingPlayer()
+        events = []
+        pipeline = worker_module.SpeechPipeline(tts, player, lambda t, **p: events.append((t, p)))
+        try:
+            pipeline.submit("坏句")
+            pipeline.submit("好句")
+            self.assertTrue(self._wait(lambda: len(player.items) >= 1))
+            self.assertEqual(player.items[0][1], "/tmp/好句.wav")
+            self.assertTrue(any(t == "tts.error" for t, _ in events))
+        finally:
+            pipeline.close()
+
+    def test_reset_drops_pending_segments(self):
+        tts = FakeTts()
+        player = RecordingPlayer()
+        pipeline = worker_module.SpeechPipeline(tts, player, lambda t, **p: None)
+        try:
+            pipeline.submit("旧的一句")
+            pipeline.reset()
+            pipeline.submit("新的一句")
+            self.assertTrue(self._wait(lambda: len(player.items) >= 1))
+            time.sleep(0.2)
+            paths = [path for _, path in player.items]
+            self.assertEqual(paths, ["/tmp/新的一句.wav"])
+        finally:
+            pipeline.close()
+
+
+class AudioPlayerQueueTest(unittest.TestCase):
+    """播放队列的取舍规则：同一次回答的分段不能互相挤掉。"""
+
+    def _player(self, tmp):
+        writer = types.SimpleNamespace(send=lambda message: None)
+        return worker_module.AudioPlayer(writer, pathlib.Path(tmp))
+
+    def test_keep_existing_preserves_segments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            player = self._player(tmp)
+            try:
+                with player._condition:
+                    player.enqueue("a.wav", "tts", 1, keep_existing=True)
+                    player.enqueue("b.wav", "tts", 1, keep_existing=True)
+                    player.enqueue("c.wav", "sound", 1)
+                    kinds = [item["kind"] for item in player._items]
+                    self.assertEqual(kinds, ["tts", "tts", "sound"])
+                    # 新一轮回答到来：旧的待播 TTS 全部丢掉。
+                    player.enqueue("d.wav", "tts", 2, keep_existing=False)
+                    kinds = [item["kind"] for item in player._items]
+                    self.assertEqual(kinds, ["sound", "tts"])
+            finally:
+                player.close()
+
+    def test_drop_pending_tts_keeps_cues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            player = self._player(tmp)
+            try:
+                with player._condition:
+                    player.enqueue("a.wav", "tts", 1, keep_existing=True)
+                    player.enqueue("b.wav", "sound", 1)
+                    player.drop_pending_tts()
+                    kinds = [item["kind"] for item in player._items]
+                    self.assertEqual(kinds, ["sound"])
+            finally:
+                player.close()
 
 
 class FakeDevice:

@@ -7,7 +7,7 @@
 - Electron 托盘、透明桌宠小窗、独立配置窗口；不监听 localhost 端口。
 - 配置/状态分离、原子写与备份恢复、safeStorage/DPAPI 保存 API Key。
 - Alt+V 剪贴板问答、Alt+X 打字提问、Ctrl+Alt+H 显隐小窗；托盘退出。
-- OpenAI 兼容 `/chat/completions` 文字与看图问答。
+- OpenAI 兼容 `/chat/completions` 文字与看图问答（流式接收，答案边生成边上屏、边合成语音）。
 - PowerShell 前台窗口元数据、UI Automation 输入焦点检测、PrintWindow 精确窗口截图；Electron 截屏兜底。
 - 自动发言隐私门禁、窗口白名单、空闲检测、帧哈希去重、失败熔断、每小时额度持久化。
 - 可选 Python 辅助进程：Caps Lock 低级钩子、受监督语音进程、提示音串行队列、ASR 懒加载、SAPI/Edge TTS。
@@ -85,6 +85,9 @@ powershell -ExecutionPolicy Bypass -File tools/setup.ps1
 > DPI 提醒：Windows 缩放不是 100% 时，系统会把请求的像素尺寸量化到物理像素，实际窗口可能比设定值大 1~2 像素。程序内部保存的是设定值（可复现，重启后不会漂移），界面上显示的是实际值。
 
 状态标签（「正在说」「思考中」等）和气泡会自动贴在人物头顶上方，并跟着小窗尺寸一起缩放。
+
+回答气泡会自己收起：开着语音时，等这一轮语音念完再收（文字不会在念之前消失）；
+关着语音时，按阅读时长估算自动收起。
 
 ## 验证
 

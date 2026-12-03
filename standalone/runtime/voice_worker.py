@@ -186,19 +186,31 @@ class AudioPlayer:
         self._thread = threading.Thread(target=self._run, name="audio-player", daemon=True)
         self._thread.start()
 
-    def enqueue(self, path: str, kind: str, generation: int) -> bool:
+    def enqueue(self, path: str, kind: str, generation: int, keep_existing: bool = False) -> bool:
         with self._condition:
             if self._closed:
                 return False
-            if kind == "tts":
+            if kind == "tts" and not keep_existing:
+                # 新一轮回答到来时，丢弃上一轮还没播的 TTS。
+                # 分段朗读时传 keep_existing=True，否则同一次回答的后几段
+                # 会把前面几段从队列里挤掉（听众只听到最后一句）。
                 self._items = deque(item for item in self._items if item["kind"] != "tts")
-            if len(self._items) >= 3:
-                # 限长 3：优先淘汰最早入队的提示音，不淘汰刚放入的 TTS。
-                index = next((i for i, item in enumerate(self._items) if item["kind"] != "tts"), 0)
+            # 限长：只淘汰「提示音」，TTS 一律保留。
+            # 原来是无差别限长 3 项，分段朗读时队列里会同时躺着好几段 TTS，
+            # 那样会把已经排好的句子挤掉，只剩最后一句能播。
+            while len(self._items) >= 12:
+                index = next((i for i, item in enumerate(self._items) if item["kind"] != "tts"), None)
+                if index is None:
+                    break
                 self._items.remove(self._items[index])
             self._items.append({"path": path, "kind": kind, "generation": generation})
             self._condition.notify_all()
             return True
+
+    def drop_pending_tts(self) -> None:
+        """丢掉队列里还没开始播的 TTS（正在播的那段放它播完）。"""
+        with self._condition:
+            self._items = deque(item for item in self._items if item["kind"] != "tts")
 
     def stop_all(self) -> int:
         with self._condition:
@@ -258,7 +270,154 @@ class AudioPlayer:
                     winsound.PlaySound(None, 0)
             with self._condition:
                 self._playing = None
+                idle = not self._items
             self._event("audio.finished", kind=item["kind"], generation=item["generation"])
+            # 队列空了就是「声音全播完了」。
+            # 主进程靠这个事件收起回答气泡：语音没念完时文字不能先消失。
+            if idle:
+                self._event("audio.idle")
+
+
+class SpeechPipeline:
+    """把主进程逐句送来的文字，边到边合成，并按原顺序播放。
+
+    为什么要绕这一圈：
+    Edge 合成一句要 1.5~2.4 秒，而模型生成一句通常更久（实测 2~4 秒）。
+      · 串行合成：第 N 句要等前 N-1 句都合成完才播，句子越多积压越重；
+      · 完全并发：谁先合成完谁先响，会出现「后一句先播」。
+    所以这里用三件套：按序编号 → 并发合成（同时最多 2 段）→ 保序播放。
+    收到的文字立刻编号入队，后台并发合成，播放时严格按编号出队，
+    听到的顺序永远和模型说的一致。
+
+    并发数卡在 2 是实测出来的：并发 3 时 8 段里出现过一次 6.8 秒的尖刺，
+    并发 2 的 8 段全在 1.5~3.0 秒之间，没有尖刺。
+    再加上模型生成一句本来就要 2~4 秒，2 个并发已经够把等待藏起来。
+    每段还有独立超时（见 tts_core.EDGE_MIN_TIMEOUT），
+    超时自动降级到本机 SAPI，绝不让一句话卡死整轮播报。
+    """
+
+    def __init__(self, tts, player, emit, max_inflight: int = 2) -> None:
+        self.tts = tts
+        self.player = player
+        self.emit = emit
+        self.max_inflight = max(1, int(max_inflight))
+        self._cond = threading.Condition()
+        self._segments: list[str] = []
+        self._synth_cursor = 0
+        self._play_cursor = 0
+        self._ready: dict[int, tuple[str, str, int]] = {}
+        self._failed: set[int] = set()
+        self._inflight = 0
+        self._generation = 0
+        self._closed = False
+        self._thread = threading.Thread(target=self._loop, name="speech", daemon=True)
+        self._thread.start()
+
+    def submit(self, text: str) -> int:
+        """提交一段要朗读的文字，返回它在队列里的序号（-1 表示空文本）。"""
+        text = (text or "").strip()
+        if not text:
+            return -1
+        with self._cond:
+            if self._closed:
+                return -1
+            self._segments.append(text)
+            seq = len(self._segments) - 1
+            self._cond.notify_all()
+            return seq
+
+    def reset(self) -> None:
+        """丢掉还没播的段（新一轮提问时调用）。
+
+        已经在合成的那一段不会去打断，但结果回来后会因代次不符被丢弃，
+        不会插进新一轮的播报里。
+        """
+        with self._cond:
+            self._generation += 1
+            self._segments.clear()
+            self._ready.clear()
+            self._failed.clear()
+            self._synth_cursor = 0
+            self._play_cursor = 0
+            self._cond.notify_all()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        self._thread.join(timeout=1.0)
+
+    # ---- 内部实现 ----
+    def _loop(self) -> None:
+        while True:
+            with self._cond:
+                self._flush_locked()
+                can_dispatch = (self._synth_cursor < len(self._segments)
+                                and self._inflight < self.max_inflight)
+                if not can_dispatch and not self._closed:
+                    self._cond.wait(0.2)
+                    continue
+                if self._closed:
+                    return
+                seq = self._synth_cursor
+                text = self._segments[seq]
+                self._synth_cursor += 1
+                self._inflight += 1
+                generation = self._generation
+            threading.Thread(target=self._synth, args=(seq, text, generation),
+                             name=f"tts-{seq}", daemon=True).start()
+
+    def _synth(self, seq: int, text: str, generation: int) -> None:
+        try:
+            path, backend = self.tts.synthesize(text)
+        except Exception as exc:
+            with self._cond:
+                self._inflight -= 1
+                stale = generation != self._generation
+                if not stale:
+                    self._failed.add(seq)
+                self._cond.notify_all()
+            if not stale:
+                self.emit("tts.error", message=f"TTS 失败：{exc}", code="tts_failed", seq=seq)
+            return
+        stale = False
+        with self._cond:
+            self._inflight -= 1
+            if generation != self._generation:
+                stale = True
+            else:
+                self._ready[seq] = (path, backend, generation)
+            self._cond.notify_all()
+        if stale:
+            # 这一段属于上一轮，直接丢掉音频文件。
+            try:
+                Path(path).unlink(missing_ok=True)
+            except Exception:
+                pass
+            return
+        with self._cond:
+            self._flush_locked()
+            self._cond.notify_all()
+
+    def _flush_locked(self) -> None:
+        """把已经合成好的段按序号交给播放器（调用方必须持有 _cond）。"""
+        while True:
+            if self._play_cursor in self._failed:
+                self._failed.discard(self._play_cursor)
+                self._play_cursor += 1
+                continue
+            item = self._ready.pop(self._play_cursor, None)
+            if item is None:
+                return
+            path, backend, generation = item
+            self._play_cursor += 1
+            if not self.player.enqueue(path, "tts", generation, keep_existing=True):
+                try:
+                    Path(path).unlink(missing_ok=True)
+                except Exception:
+                    pass
+                continue
+            self.emit("tts.queued", backend=backend, segments=1, seq=self._play_cursor - 1)
 
 
 class VoiceWorker:
@@ -282,9 +441,15 @@ class VoiceWorker:
                        "maxRecordSec": 60, "computeType": "int8", "cpuThreads": 4,
                        "language": "zh", "timeoutSec": 30, "inputDevice": ""}
         self.player = AudioPlayer(writer, Path(__file__).resolve().parent / "sounds")
+        self.split_for_speech = None
+        self.pipeline = None
         try:
-            from tts.tts_core import TTSCore
+            from tts.tts_core import TTSCore, split_for_speech
             self.tts = TTSCore(output_dir=tmp_dir())
+            self.split_for_speech = split_for_speech
+            # 播报管线：主进程逐句送进来，这里并发合成、按序播放。
+            self.pipeline = SpeechPipeline(self.tts, self.player,
+                                           lambda event_type, **payload: self.event(event_type, **payload))
         except Exception as exc:
             self.tts = None
             log("tts_import_failed", error=repr(exc))
@@ -625,6 +790,8 @@ class VoiceWorker:
             self.player.stop_all()
             if self.tts is not None:
                 self.tts.cancel()
+            if self.pipeline is not None:
+                self.pipeline.reset()
             self.record_stop.clear()
             self.round_id += 1
             self.record_generation += 1
@@ -659,31 +826,23 @@ class VoiceWorker:
             raise WorkerError("invalid_params", "text 必须是非空字符串")
         if len(text) > 20000:
             raise WorkerError("invalid_params", "TTS 文字不能超过 20000 字符")
-        if self.tts is None:
+        if self.tts is None or self.pipeline is None:
             raise WorkerError("tts_unavailable", "TTS 核心加载失败")
         self._apply_config(params)
-        generation = self.record_generation
+        # 取消标记只挡「还没开始的合成」，所以新一轮播报要清掉它。
         self.tts.reset_cancellation()
-
-        def synthesize() -> None:
-            path = None
-            try:
-                path, backend = self.tts.synthesize(text)
-                if self.shutdown.is_set() or generation != self.record_generation:
-                    return
-                if not self.player.enqueue(path, "tts", generation):
-                    path.unlink(missing_ok=True)
-                    return
-                self.event("tts.queued", backend=backend, preview=preview, generation=generation)
-            except Exception as exc:
-                if path is not None:
-                    Path(path).unlink(missing_ok=True)
-                if not self.shutdown.is_set() and generation == self.record_generation:
-                    self.event("tts.error", message=f"TTS 失败：{exc}",
-                               code="tts_failed", preview=preview)
-
-        threading.Thread(target=synthesize, name="tts-synth", daemon=True).start()
-        return {"accepted": True, "preview": preview, "generation": generation}
+        # 切句后逐段提交：管线会并发合成、按原顺序播放。
+        # 增量模式送来的是模型刚吐出的一句，本来就是完整句子，
+        # 再切一次只是防止极长的句子拖慢首段。
+        segments = self.split_for_speech(text) if self.split_for_speech else [text]
+        if not segments:
+            raise WorkerError("invalid_params", "没有可朗读的文字")
+        seqs = [self.pipeline.submit(segment) for segment in segments]
+        seqs = [seq for seq in seqs if seq >= 0]
+        if not seqs:
+            raise WorkerError("invalid_params", "没有可朗读的文字")
+        return {"accepted": True, "preview": preview, "segments": len(seqs),
+                "firstSeq": seqs[0]}
 
     def _resolve_input_device(self, sd, device):
         """把配置里的设备标识解析成 sounddevice 设备号；解析不了就用系统默认。"""
@@ -896,18 +1055,48 @@ class VoiceWorker:
         return {"devices": devices, "defaultIndex": default_in}
 
     def warmup(self, params: dict) -> dict:
-        """提前把录音依赖 import 进来：首次按键不必等 1~2 秒的 portaudio 加载。"""
+        """提前把录音依赖 import 进来：首次按键不必等 1~2 秒的 portaudio 加载。
+
+        同时预热 TTS：edge_tts 首次 import 要 687ms，ffmpeg 首次定位也要几十毫秒。
+        不预热的话，用户第一次听到回答时会额外干等将近一秒。
+
+        Edge 连接预热放在后台线程里做：它要发一次真实网络请求（最慢 7 秒），
+        不能把协议线程堵住——按键提问的请求还排在后面。
+        """
         try:
             sd = importlib.import_module("sounddevice")
             importlib.import_module("soundfile")
         except Exception as exc:
             raise WorkerError("warmup_failed", f"录音依赖预热失败：{exc}") from exc
+        # 主进程会把当前语音配置带过来：预热要用用户实际选的后端，
+        # 选了本机 SAPI 就不该去联网握手。
+        try:
+            self._apply_config(params)
+        except WorkerError:
+            pass
         devices = []
         try:
             devices = [str(d.get("name", "")) for d in sd.query_devices()]
         except Exception:
             devices = []
-        return {"ok": True, "deviceCount": len(devices)}
+        tts_warmed = False
+        if self.tts is not None:
+            try:
+                importlib.import_module("edge_tts")
+                importlib.import_module("imageio_ffmpeg")
+                importlib.import_module("imageio_ffmpeg").get_ffmpeg_exe()
+                tts_warmed = True
+            except Exception as exc:
+                log("tts_warmup_failed", error=repr(exc))
+            if tts_warmed and self.tts.backend != "sapi":
+                def warm_edge() -> None:
+                    try:
+                        ok = self.tts.warm_connection(self.tts.backend)
+                        log("tts_connection_warmed", ok=ok)
+                    except Exception as exc:
+                        log("tts_connection_warm_failed", error=repr(exc))
+                threading.Thread(target=warm_edge, name="tts-warm", daemon=True).start()
+        return {"ok": True, "deviceCount": len(devices), "ttsWarmed": tts_warmed}
 
     def status(self) -> dict:
         with self.state_lock:
@@ -928,6 +1117,8 @@ class VoiceWorker:
             thread.join(timeout=1.0)
         if self.tts is not None:
             self.tts.cancel()
+        if self.pipeline is not None:
+            self.pipeline.close()
         self.player.close()
         with self.model_lock:
             self.model = None
@@ -960,6 +1151,8 @@ def dispatch(worker: VoiceWorker, request: dict) -> None:
             generation = worker.player.stop_all()
             if worker.tts is not None:
                 worker.tts.cancel()
+            if worker.pipeline is not None:
+                worker.pipeline.reset()
             result = {"stopped": True, "generation": generation}
         elif method == "status":
             result = worker.status()

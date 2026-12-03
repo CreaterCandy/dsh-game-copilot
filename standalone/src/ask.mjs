@@ -1,5 +1,43 @@
 import { EventEmitter } from 'node:events';
 
+// 句子终止符：流式收到这些字符就说明一句话可以拿去合成了。
+const SENTENCE_END = '。！？；!?;\n';
+// 攒够这么多字才切一句：太短的句子合成开销占比高，合并不划算。
+const MIN_SEGMENT_CHARS = 8;
+
+/**
+ * 从增量文本里切出「可以拿去朗读」的完整句子。
+ *
+ * 为什么要边收边切：整段合成要等全部音频下载完（1.5~2.4 秒），
+ * 一句话一成型就送 TTS，用户能早 1 秒多听到声。
+ */
+export class SentenceSplitter {
+  constructor(onSentence) { this.onSentence = onSentence; this.buffer = ''; }
+  push(delta) {
+    this.buffer += delta;
+    let idx;
+    while ((idx = this.buffer.search(/[。！？；!?;\n]/)) >= 0) {
+      const piece = this.buffer.slice(0, idx + 1).trim();
+      this.buffer = this.buffer.slice(idx + 1);
+      if (piece) this.onSentence?.(piece);
+    }
+    // 缓冲里已经攒够字数但还没有标点：按逗号切，避免长句迟迟不合成。
+    if (this.buffer.length >= 40) {
+      const cut = this.buffer.lastIndexOf('，');
+      if (cut >= MIN_SEGMENT_CHARS) {
+        const piece = this.buffer.slice(0, cut + 1).trim();
+        this.buffer = this.buffer.slice(cut + 1);
+        if (piece) this.onSentence?.(piece);
+      }
+    }
+  }
+  flush() {
+    const tail = this.buffer.trim();
+    this.buffer = '';
+    if (tail) this.onSentence?.(tail);
+  }
+}
+
 export class AskService extends EventEmitter {
   constructor({ llm, capture, getConfig, getText, logger }) {
     super(); this.llm = llm; this.capture = capture; this.getConfig = getConfig; this.getText = getText; this.log = logger;
@@ -25,20 +63,61 @@ export class AskService extends EventEmitter {
       if (prompt.length > 12000) { prompt = prompt.slice(0, 12000); this.emit('notice', '文字过长，已截断到前 12000 字'); }
       if (mode !== 'auto' && !prompt) throw new Error('请输入问题');
       let shot = image;
-      if (!shot && cfg.api.vision && mode !== 'voice') {
+      if (!shot && cfg.api.vision && mode !== 'auto') {
         if (mode === 'type') {
           // 打字提问时焦点已经在小窗上，事后再抓前台只能抓到自己。
           // 画面由主进程在抢焦点之前预取，这里拿不到就退回纯文字回答。
           this.emit('notice', '未能获取当前画面，已按纯文字回答');
         } else {
-          const meta = await this.capture.meta();
-          if (meta.isOwnProcess) throw new Error('当前焦点是助理窗口，请切回游戏后再问');
-          shot = await this.capture.allowedCapture({ hwnd: meta.hwnd, rect: meta.rect });
+          // 语音提问同样要能看画面。以前这里写着 mode !== 'voice'，
+          // 结果语音问答永远只发纯文字，模型自然回答「我看不到你的屏幕」——
+          // 不是模型不支持看图，是我们压根没把图发出去。
+          // 用 fgMeta()（Python ctypes，约 200ms）而不是 meta()（PowerShell，1.4 秒）：
+          // 这一步在关键路径上，省下的就是用户等的时间。
+          const meta = await (this.capture.fgMeta ? this.capture.fgMeta() : this.capture.meta());
+          if (meta.isOwnProcess) {
+            // 焦点在助理自己身上（用户刚点过小窗）：不报错，退回纯文字回答。
+            this.emit('notice', '当前焦点在助理窗口，已按纯文字回答');
+          } else {
+            try {
+              shot = await this.capture.allowedCapture({ hwnd: meta.hwnd, rect: meta.rect });
+            } catch (e) {
+              // 截图失败不该让整次问答失败：退回纯文字，模型仍能回答。
+              this.log?.warn('capture', 'ask_capture_failed', { mode, error: e.message });
+              this.emit('notice', '未能获取当前画面，已按纯文字回答');
+            }
+          }
         }
       }
       if (mode === 'auto' && !shot) throw new Error('自动发言需要有效画面');
-      const messages = [...this.history, { role: 'user', content: prompt || '观察当前画面，给出一条简短、可操作的《幸福工厂》提示；如果无需打扰就不要重复建议。' }];
-      const result = await this.llm.chat({ messages, image: shot, signal: controller.signal });
+      // persona 必须真的发给模型，否则用户在设置页写的「助手设定」形同虚设，
+      // 模型不知道自己是游戏助手，回答就会又长又跑题。
+      const persona = String(cfg.persona || '').trim();
+      const messages = [];
+      if (persona) messages.push({ role: 'system', content: persona });
+      messages.push(...this.history);
+      messages.push({ role: 'user', content: prompt || '观察当前画面，给出一条简短、可操作的《幸福工厂》提示；如果无需打扰就不要重复建议。' });
+
+      // 逐句派发：每凑够一句就送 TTS，不用等整段生成完。
+      let spoken = 0;
+      const splitter = new SentenceSplitter(sentence => {
+        if (this.current !== run) return;
+        spoken += 1;
+        this.emit('speech', { sentence, mode });
+      });
+      const result = await this.llm.chat({
+        messages,
+        image: shot,
+        signal: controller.signal,
+        onDelta: (delta) => { if (this.current === run) splitter.push(delta); },
+      });
+      splitter.flush();
+      // 端点不支持流式时 onDelta 一次都不会触发，
+      // 这时必须把整段回答当成一句送出去，否则语音会整个丢掉。
+      if (this.current === run && spoken === 0) {
+        spoken += 1;
+        this.emit('speech', { sentence: result.text, mode });
+      }
       if (this.current !== run) return null;
       this.lastAnswer = result.text;
       this.history.push({ role: 'user', content: prompt }, { role: 'assistant', content: result.text });

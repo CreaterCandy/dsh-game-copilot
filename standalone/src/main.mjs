@@ -30,6 +30,14 @@ let overlayHitRects = { pet: null, askbar: null }, overlayDragging = false, over
 const bubbleState = new BubbleState({ autoHideMs: 12000, onChange: () => emitState({}) });
 let lastAnswer = '';
 let typeShotSeq = 0, typeShotTask = null, typeShotImage = null;
+// 回答气泡的收起时机靠这几个标记：
+//   answerStreaming —— 模型还在生成，后面可能还有句子没送到 TTS；
+//   speechSent      —— 已经送去合成的句子数；
+//   speechPlayed    —— 已经播完的音频段数；speechFailed 是合成失败的段数。
+// 只有「模型不生成了」且「送出去的句子都播完/失败了」才收起气泡：
+// 太早收起会出现「话还没说完，文字先没了」；
+// 用 audioIdle 判断是错的——句子刚送出去、还在合成时，播放器本来就是空的。
+let answerStreaming = false, speechSent = 0, speechPlayed = 0, speechFailed = 0, audioIdle = true;
 
 function publicConfig() { const c=structuredClone(config); delete c.api.keyEncrypted; c.apiKeySet=!!apiKey; return c; }
 function asrModelReady() {
@@ -50,6 +58,23 @@ function emitState(patch = {}) {
   for (const win of [settingsWindow, overlayWindow]) win?.webContents.send('state:changed', s);
 }
 function sendStatus(message, error=false) { settingsWindow?.webContents.send('settings:status', { message, error }); }
+// 语音播报的兜底收起时间：万一 TTS 进程挂掉、气泡会一直挂着，
+// 90 秒后无论如何收掉，不能让回答永远赖在小窗上。
+const ANSWER_MAX_HIDE_MS = 90000;
+function speechEnabled() { return !!(config.voice.enabled && helpers?.available); }
+// 中文阅读速度按每秒 5 字估算，再留一点余量。
+function estimateReadMs(text) {
+  const n = String(text || '').length;
+  return Math.max(2500, Math.round(n / 5) * 1000 + 1200);
+}
+// 回答气泡什么时候可以收起：模型不生成了，且送出去的句子都播完（或失败）了。
+function maybeHideAnswer() {
+  if (!speechEnabled()) return;   // 没开语音：按阅读时长定时收起，不走这里
+  if (bubbleState.bubbleKind !== 'answer' || !bubbleState.bubble) return;
+  if (answerStreaming) return;
+  if (speechPlayed + speechFailed < speechSent) return;
+  bubbleState.hide();
+}
 function registerHotkeys() {
   globalShortcut.unregisterAll();
   for (const [name, key] of Object.entries(config.hotkeys)) {
@@ -212,8 +237,16 @@ function setupVoice() {
     // 按下后很快松手、或录音线程还没起来就松手，都会走这条取消分支。
     // 主进程必须接住它，否则界面会永远停在「识别中」。
     if(msg.type==='voice.cancelled'){voiceActive=false;voicePending=false;emitState({voiceStatus:'idle'});}
-    if(msg.type==='tts.queued')emitState({voiceStatus:'speaking'});
-    if(msg.type==='audio.finished'&&msg.payload?.kind==='tts')emitState({voiceStatus:'idle'});
+    if(msg.type==='tts.queued'){audioIdle=false;emitState({voiceStatus:'speaking'});}
+    if(msg.type==='tts.error'){speechFailed+=1;emitState({voiceStatus:'idle'});maybeHideAnswer();}
+    if(msg.type==='audio.finished'&&msg.payload?.kind==='tts'){speechPlayed+=1;maybeHideAnswer();}
+    // 声音播完了：这时才把「正在说」的状态收回 idle。
+    // 不能逐段就收，多段朗读时会闪。
+    if(msg.type==='audio.idle'){
+      audioIdle=true;
+      const pending=(speechPlayed+speechFailed)<speechSent;
+      emitState({voiceStatus:pending?'speaking':'idle'});
+    }
   });
   const unstable=()=>{emitState({helperError:true,voiceStatus:'idle',bubble:'语音辅助进程异常，文字问答仍可使用',bubbleKind:'error'});state.patch({autoPausedUntil:Date.now()+900000});};
   for(const h of [helpers.system,helpers.voice]) h.on('health',()=>emitState());
@@ -230,7 +263,9 @@ function syncVoiceRuntime() {
       // 不预热的话第一次按 CapsLock 既没有提示音，请求也会在进程起来前丢掉。
       helpers.voice.start();
       if (!voiceWarmed) {
-        helpers.voice.request('warmup', {}, 20000).then(() => { voiceWarmed = true; }).catch(() => {});
+        // 把当前语音配置一起带过去（顶层字段，和 tts.speak 同一套口径）：
+        // 预热要用用户实际选的后端，选了本机 SAPI 就不该去联网握手。
+        helpers.voice.request('warmup', { backend: config.voice.backend, voice: config.voice.voice, rate: config.voice.rate }, 20000).then(() => { voiceWarmed = true; }).catch(() => {});
       }
     }
     else {
@@ -263,7 +298,30 @@ else {
     llm=new LlmClient({getConfig:()=>config,getApiKey:()=>apiKey,logger});
     capture=new CaptureService({root:assetRoot,logger,electron:{desktopCapturer,screen,nativeImage,BrowserWindow}});
     ask=new AskService({llm,capture,getConfig:()=>config,getText:async()=>clipboard.readText(),logger});
-    ask.on('state',patch=>{emitState(patch);if(patch.bubbleKind==='answer'&&config.voice.enabled&&helpers?.available){helpers.voice.start();helpers.voice.request('tts.speak',{text:patch.bubble,rate:config.voice.rate,backend:config.voice.backend,voice:config.voice.voice}).catch(()=>{});}});
+    // 语音播报：模型边生成边逐句送来，这里逐句送 TTS。
+    // worker 端并发合成、按原顺序播放，所以「文字一上屏就开始出声」。
+    ask.on('speech',({sentence})=>{
+      if(!speechEnabled()||!sentence)return;
+      speechSent += 1;
+      helpers.voice.start();
+      helpers.voice.request('tts.speak',{text:sentence,rate:config.voice.rate,backend:config.voice.backend,voice:config.voice.voice})
+        .catch(()=>{ speechFailed += 1; maybeHideAnswer(); });
+    });
+    ask.on('state',patch=>{
+      emitState(patch);
+      if(patch.bubble===''){answerStreaming=false;}
+      if(patch.askStatus==='thinking'){
+        // 新一轮提问：丢掉上一轮没播完的语音，重新开始计时。
+        answerStreaming=true; speechSent=0; speechPlayed=0; speechFailed=0; audioIdle=true;
+        bubbleState.cancelHide();
+        if(speechEnabled())helpers.voice.request('audio.stop').catch(()=>{});
+      }
+      if(patch.bubbleKind==='answer'){
+        // 开语音时等念完再收（由播完计数触发）；没开语音就按阅读时长收。
+        bubbleState.scheduleHide(speechEnabled()?ANSWER_MAX_HIDE_MS:estimateReadMs(patch.bubble));
+      }
+    });
+    ask.on('answer',()=>{ answerStreaming=false; maybeHideAnswer(); });
     helpers=createHelpers({root:assetRoot,logger,onEvent:()=>{},onUnstable:()=>{emitState({helperError:true,voiceStatus:'idle'});state.patch({autoPausedUntil:Date.now()+900000});sendStatus('系统辅助进程反复异常，已临时暂停自动发言',true);}});
     // 轻量前台查询优先走 Python（ctypes，约 200ms），没有 Python 才退回 PowerShell。
     capture.python = helpers.python;

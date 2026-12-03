@@ -8,9 +8,9 @@ import { ConfigStore } from '../src/config-store.mjs';
 import { StateStore } from '../src/state.mjs';
 import { SecretStore } from '../src/secrets.mjs';
 import { redact } from '../src/log.mjs';
-import { LlmClient, LlmError } from '../src/llm.mjs';
+import { LlmClient, LlmError, SseTextReader } from '../src/llm.mjs';
 import { AutoSpeaker } from '../src/auto.mjs';
-import { AskService } from '../src/ask.mjs';
+import { AskService, SentenceSplitter } from '../src/ask.mjs';
 import { BubbleState } from '../src/bubble.mjs';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'gpc-test-'));
@@ -130,4 +130,104 @@ test('旧存档里任意宽高比会被归一化，不判配置损坏', () => {
   assert.equal(bad.ok, true);
   assert.equal(bad.config.overlay.width, OVERLAY_BASE.width);
   assert.equal(bad.config.overlay.height, OVERLAY_BASE.height);
+});
+
+test('流式切句：一句一成型就派发，尾巴也不能丢', () => {
+  const pieces = [];
+  const splitter = new SentenceSplitter(s => pieces.push(s));
+  splitter.push('先来一句。');
+  assert.deepEqual(pieces, ['先来一句。']);
+  splitter.push('第二句还没完');
+  assert.deepEqual(pieces, ['先来一句。']);
+  splitter.push('，现在完了。');
+  assert.deepEqual(pieces, ['先来一句。', '第二句还没完，现在完了。']);
+  splitter.push('结尾没有标点');
+  splitter.flush();
+  assert.deepEqual(pieces, ['先来一句。', '第二句还没完，现在完了。', '结尾没有标点']);
+});
+
+test('SSE 解析只取正文，不把思考过程混进气泡和语音', () => {
+  const deltas = [];
+  const reader = new SseTextReader(d => deltas.push(d));
+  const enc = new TextEncoder();
+  reader.push(enc.encode('data: {"choices":[{"delta":{"reasoning_content":"我在想"}}]}\n\n'));
+  reader.push(enc.encode('data: {"choices":[{"delta":{"content":"答"}}]}\n\n'));
+  reader.push(enc.encode('data: {"choices":[{"delta":{"content":"案"}}]}\n\n'));
+  reader.push(enc.encode('data: [DONE]\n\n'));
+  assert.deepEqual(deltas, ['答', '案']);
+  assert.equal(reader.text, '答案');
+});
+
+test('助手设定（persona）必须真的发给模型', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  cfg.persona = '你是《幸福工厂》游戏助手，说话简短。';
+  let sent = null;
+  const llm = { chat: async ({ messages }) => { sent = messages; return { text: '好', usage: {} }; } };
+  const capture = { meta: async () => ({ isOwnProcess: false, hwnd: 1, rect: null }) };
+  const service = new AskService({ llm, capture, getConfig: () => cfg, getText: async () => '', logger: null });
+  await service.submit({ mode: 'type', text: '问题' });
+  assert.equal(sent[0].role, 'system');
+  assert.equal(sent[0].content, cfg.persona);
+  assert.equal(sent.at(-1).role, 'user');
+  assert.equal(sent.at(-1).content, '问题');
+});
+
+test('语音提问也要带截图，否则模型只会说看不到屏幕', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  cfg.api.vision = true;
+  let received = null;
+  const llm = { chat: async ({ image }) => { received = image; return { text: '看到了', usage: {} }; } };
+  const capture = {
+    fgMeta: async () => ({ isOwnProcess: false, hwnd: 42, rect: null }),
+    allowedCapture: async () => ({ dataUrl: 'data:image/jpeg;base64,AAA', bytes: 3 }),
+  };
+  const service = new AskService({ llm, capture, getConfig: () => cfg, getText: async () => '', logger: null });
+  await service.submit({ mode: 'voice', text: '我现在在干嘛' });
+  assert.ok(received, '语音提问必须带图');
+  assert.equal(received.bytes, 3);
+});
+
+test('端点不支持流式时退回一次性解析，并仍然产出语音', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: '一次性回答。' } }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+  const llm = new LlmClient({ getConfig: () => cfg, getApiKey: () => 'k' });
+  const deltas = [];
+  const r = await llm.chat({ messages: [{ role: 'user', content: 'hi' }], onDelta: (d) => deltas.push(d) });
+  assert.equal(r.text, '一次性回答。');
+  assert.deepEqual(deltas, ['一次性回答。']);
+});
+
+test('非流式端点也走一次性解析并回调增量', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: '普通回答' } }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+  const llm = new LlmClient({ getConfig: () => cfg, getApiKey: () => 'k' });
+  const deltas = [];
+  const r = await llm.chat({ messages: [{ role: 'user', content: 'hi' }], onDelta: (d) => deltas.push(d) });
+  assert.equal(r.text, '普通回答');
+  assert.deepEqual(deltas, ['普通回答']);
+});
+
+test('回答气泡会按时收起，且语音念完前不会被提前清掉', () => {
+  const bubble = new BubbleState({ autoHideMs: 50 });
+  bubble.patch({ bubble: '这是一段回答', bubbleKind: 'answer' });
+  // 语音在念：主进程还没调 hide，气泡必须留着。
+  assert.equal(bubble.snapshot().bubble, '这是一段回答');
+  bubble.hide();
+  assert.equal(bubble.snapshot().bubble, '');
+  assert.equal(bubble.snapshot().bubbleKind, 'info');
+});
+
+test('回答气泡按阅读时长自动收起', async () => {
+  const bubble = new BubbleState({ autoHideMs: 0 });
+  bubble.patch({ bubble: '回答', bubbleKind: 'answer' });
+  bubble.scheduleHide(30);
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(bubble.snapshot().bubble, '');
+});
+
+test('错误气泡仍然按 autoHideMs 自动收起', async () => {
+  const bubble = new BubbleState({ autoHideMs: 20 });
+  bubble.patch({ bubble: '出错了', bubbleKind: 'error' });
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(bubble.snapshot().bubble, '');
 });
