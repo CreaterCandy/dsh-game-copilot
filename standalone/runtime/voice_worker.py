@@ -12,6 +12,8 @@ import sys
 import threading
 import time
 import traceback
+import wave
+from array import array
 from collections import deque
 from ctypes import wintypes
 from pathlib import Path
@@ -203,7 +205,7 @@ class VoiceWorker:
         self.model_loading = False
         self.config = {"backend": "auto", "voice": "", "rate": 1.0, "asrModel": "small",
                        "maxRecordSec": 60, "computeType": "int8", "cpuThreads": 4,
-                       "language": "zh", "timeoutSec": 30}
+                       "language": "zh", "timeoutSec": 30, "inputDevice": ""}
         self.player = AudioPlayer(writer, Path(__file__).resolve().parent / "sounds")
         try:
             from tts.tts_core import TTSCore
@@ -242,7 +244,7 @@ class VoiceWorker:
             voice = voice.get("voice", voice)
         if isinstance(voice, dict):
             for key in ("backend", "voice", "rate", "asrModel", "maxRecordSec",
-                        "computeType", "cpuThreads", "language", "timeoutSec"):
+                        "computeType", "cpuThreads", "language", "timeoutSec", "inputDevice"):
                 if key in voice:
                     self.config[key] = voice[key]
         elif voice is not None:
@@ -250,7 +252,7 @@ class VoiceWorker:
             if isinstance(voice, str):
                 self.config["voice"] = voice
         for key in ("backend", "voice", "rate", "asrModel", "maxRecordSec",
-                    "computeType", "cpuThreads", "language", "timeoutSec"):
+                    "computeType", "cpuThreads", "language", "timeoutSec", "inputDevice"):
             if key in params:
                 self.config[key] = params[key]
         try:
@@ -267,7 +269,7 @@ class VoiceWorker:
             raise WorkerError("invalid_params", "TTS backend 必须是 auto/sapi/edge")
         if self.tts is not None:
             self.tts.backend = self.config["backend"]
-            self.tts.voice = str(self.config["voice"] or "")
+            self.tts.voice = str(self.config["voice"] or "") or "Xiaoxiao"
             self.tts.rate = self.config["rate"]
             self.tts.edge_timeout = self.config["timeoutSec"]
 
@@ -335,16 +337,15 @@ class VoiceWorker:
     def _record(self, generation: int, max_sec: float) -> None:
         wav_path: Path | None = None
         stream = None
-        sound_file = None
+        wav_file = None
         started = False
         try:
             try:
                 sd = importlib.import_module("sounddevice")
                 sf = importlib.import_module("soundfile")
-                numpy = importlib.import_module("numpy")
             except ImportError as exc:
                 raise WorkerError("record_dependency_missing",
-                                  "录音依赖缺失，请安装 sounddevice/soundfile/numpy") from exc
+                                  "录音依赖缺失，请安装 sounddevice/soundfile") from exc
             if generation != self.record_generation or self.record_stop.is_set():
                 self.event("voice.cancelled", reason="released_while_loading", generation=generation)
                 return
@@ -353,8 +354,12 @@ class VoiceWorker:
             tmp_dir().mkdir(parents=True, exist_ok=True)
             wav_path = tmp_dir() / f"record-{os.getpid()}-{time.time_ns()}-{generation}.wav"
             try:
-                sound_file = sf.SoundFile(str(wav_path), mode="w", samplerate=SAMPLE_RATE,
-                                          channels=1, subtype="PCM_16")
+                # 用标准库 wave 写 WAV：sf.SoundFile.write() 只接受 numpy 数组，
+                # 而录音回调拿到的是 16 位小端原始字节，只有 wave.writeframes 能直接写。
+                wav_file = wave.open(str(wav_path), "wb")
+                wav_file.setnchannels(1)
+                wav_file.setsampwidth(2)
+                wav_file.setframerate(SAMPLE_RATE)
                 frames: list[bytes] = []
 
                 def callback(indata, frame_count, time_info, status) -> None:
@@ -363,20 +368,20 @@ class VoiceWorker:
                     if self.record_stop.is_set() or generation != self.record_generation:
                         return
                     try:
-                        pcm = (numpy.clip(indata[:, 0], -1.0, 1.0) * 32767).astype("<i2")
-                        frames.append(pcm.tobytes())
+                        # InputStream(dtype="int16") 交回来的就是 16 位小端 PCM，
+                        # 直接取字节即可。这里绝不能再按 float 数组做 [:, 0] 切片：
+                        # RawInputStream 的原始缓冲区不支持 numpy 索引，
+                        # 那样写每帧都会抛 TypeError，WAV 最终是空的。
+                        frames.append(indata.tobytes() if hasattr(indata, "tobytes") else bytes(indata))
                     except Exception as exc:
                         log("record_callback_error", error=repr(exc))
 
-                stream = sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=1024,
-                                           dtype="float32", channels=1, callback=callback)
+                stream = self._open_input_stream(sd, callback, self.config.get("inputDevice"))
                 stream.start()
             except Exception as exc:
                 raise WorkerError("mic_unavailable", f"无法启动麦克风：{exc}") from exc
             started = True
-            self.record_stop.clear()
             self.set_state("recording")
-            self.player.enqueue(str(self._sound_path("start")), "sound", generation)
             self.event("voice.recording", generation=generation, maxRecordSec=max_sec)
             # 事件等待使停止请求立即生效，不需要协议线程 sleep。
             if self.record_stop.wait(max_sec):
@@ -389,27 +394,40 @@ class VoiceWorker:
                 stream.stop()
                 stream.close()
                 stream = None
-                # callback 已返回后写文件，避免 soundfile 跨线程并发写。
-                for block in frames:
-                    sound_file.write(block)
+                # callback 已返回后写文件，避免跨线程并发写。
+                if not frames:
+                    raise WorkerError("empty_audio",
+                                      "没有采集到麦克风数据，请检查输入设备是否被占用")
+                wav_file.writeframes(b"".join(frames))
+            except WorkerError:
+                raise
             except Exception as exc:
                 raise WorkerError("record_failed", f"录音结束失败：{exc}") from exc
             finally:
-                if sound_file is not None:
-                    sound_file.close()
-                    sound_file = None
+                if wav_file is not None:
+                    try:
+                        wav_file.close()
+                    except Exception:
+                        pass
+                    wav_file = None
             if generation != self.record_generation or self.shutdown.is_set():
                 return
             self.record_stop.set()
             self.set_state("transcribing")
-            self.player.enqueue(str(self._sound_path("stop")), "sound", generation)
             model = self._load_model()
+            if generation != self.record_generation or self.shutdown.is_set():
+                self.event("voice.transcript_discarded", generation=generation, reason="superseded")
+                return
             self.model_last_idle = time.monotonic()
             started_at = time.monotonic()
             self.event("voice.transcribing", generation=generation)
             try:
+                # 自己读 WAV 交给 transcribe：faster-whisper 自带的 av.open 解码
+                # 在 PyAV 19 上会因为 metadata_errors 参数被移除而直接抛 TypeError。
+                # 录音本身就是 16k 单声道 PCM，直接转 numpy 最稳，也省掉一次解码。
+                audio, _rate = sf.read(str(wav_path), dtype="float32", always_2d=False)
                 segments, info = model.transcribe(
-                    str(wav_path), language=str(self.config["language"] or None),
+                    audio, language=str(self.config["language"] or None),
                     beam_size=5, vad_filter=True, condition_on_previous_text=False)
                 text = "".join(segment.text for segment in segments).strip()
             except Exception as exc:
@@ -418,11 +436,14 @@ class VoiceWorker:
             if generation != self.record_generation:
                 self.event("voice.transcript_discarded", generation=generation, reason="stale")
                 return
+            if not text:
+                raise WorkerError("empty_transcript", "没有识别到有效语音")
+            self.player.enqueue(str(self._sound_path("complete")), "sound", generation)
             self.event("voice.transcript", text=text, generation=generation,
                        language=getattr(info, "language", None),
                        durationSec=round(time.monotonic() - started_at, 3))
-            if not text:
-                raise WorkerError("empty_transcript", "没有识别到有效语音")
+            log("transcript_ready", generation=generation, characters=len(text),
+                durationSec=round(time.monotonic() - started_at, 3))
         except WorkerError as exc:
             if generation == self.record_generation:
                 self.record_stop.set()
@@ -430,7 +451,6 @@ class VoiceWorker:
                 self.event("voice.error", code=exc.code, message=str(exc), generation=generation)
                 if exc.code in {"mic_unavailable", "record_dependency_missing", "record_failed"}:
                     self.player.enqueue(str(self._sound_path("error")), "sound", generation)
-                    self.player.enqueue(str(self._sound_path("stop")), "sound", generation)
         except Exception as exc:
             log("record_unexpected_error", error=repr(exc), traceback=traceback.format_exc(limit=5))
             if generation == self.record_generation:
@@ -445,14 +465,16 @@ class VoiceWorker:
                     stream.close()
                 except Exception:
                     pass
-            if sound_file is not None:
+            if wav_file is not None:
                 try:
-                    sound_file.close()
+                    wav_file.close()
                 except Exception:
                     pass
             if wav_path is not None:
                 wav_path.unlink(missing_ok=True)
-            if generation == self.record_generation and self.state in {"recording", "transcribing", "loading_model"}:
+            # 失败态必须复位为 idle：否则一次麦克风失败后，
+            # start_record 会一直拒绝，语音功能被永久锁死。
+            if generation == self.record_generation and self.state != "idle":
                 self.set_state("idle")
 
     def _sound_path(self, name: str) -> Path:
@@ -467,9 +489,8 @@ class VoiceWorker:
     def start_record(self, params: dict) -> dict:
         with self.state_lock:
             if self.state == "failed":
-                raise WorkerError("mic_unavailable", "本次录音已失败，请先松开 CapsLock 再重试")
-            if self.state == "loading_model":
-                raise WorkerError("model_loading", "语音模型正在加载，请等待本次按压结束")
+                # 上一次失败留下的状态不能锁死语音：这里直接复位后允许重试。
+                self.state = "idle"
             if self.state == "recording":
                 raise WorkerError("already_recording", "已经在录音中")
             self._apply_config(params)
@@ -477,11 +498,15 @@ class VoiceWorker:
             self.player.stop_all()
             if self.tts is not None:
                 self.tts.cancel()
-            self.record_stop.set()
+            self.record_stop.clear()
             self.round_id += 1
             self.record_generation += 1
             generation = self.record_generation
             max_sec = self.config["maxRecordSec"]
+            # 按下音在协议线程里立刻播放：录音线程首次要 import sounddevice，
+            # 冷启动可能耗时 1~2 秒，提示音若等线程就绪会让人以为按键没生效。
+            self.player.enqueue(str(self._sound_path("start")), "sound", generation)
+            self.set_state("starting")
             self.record_thread = threading.Thread(target=self._record, args=(generation, max_sec),
                                                   name=f"record-{generation}", daemon=True)
             self.record_thread.start()
@@ -490,7 +515,11 @@ class VoiceWorker:
     def stop_record(self, params: dict) -> dict:
         with self.state_lock:
             generation = params.get("generation", self.record_generation)
-            was_active = self.state in {"loading_model", "recording", "transcribing"}
+            was_active = self.state in {"starting", "loading_model", "recording", "transcribing"}
+            if was_active:
+                # 松开音与旧版三段音语义对齐：按下-咔 / 松开-高低 / 出字-上扬。
+                # 先入队再置停止标志，保证顺序是「start → stop → complete」。
+                self.player.enqueue(str(self._sound_path("stop")), "sound", generation)
             self.record_stop.set()
             if not was_active:
                 self.set_state("idle")
@@ -529,6 +558,143 @@ class VoiceWorker:
         threading.Thread(target=synthesize, name="tts-synth", daemon=True).start()
         return {"accepted": True, "preview": preview, "generation": generation}
 
+    def _resolve_input_device(self, sd, device):
+        """把配置里的设备标识解析成 sounddevice 设备号；解析不了就用系统默认。"""
+        if device in (None, "", "auto"):
+            return None
+        try:
+            index = int(str(device).strip())
+        except (TypeError, ValueError):
+            index = None
+        if index is not None:
+            try:
+                sd.query_devices(index, "input")
+                return index
+            except Exception:
+                return None
+        try:
+            wanted = str(device).strip().lower()
+            for i, info in enumerate(sd.query_devices()):
+                if info.get("max_input_channels", 0) > 0 and wanted in str(info.get("name", "")).lower():
+                    return i
+        except Exception:
+            pass
+        return None
+
+    def _open_input_stream(self, sd, callback, device=None):
+        kwargs = {"samplerate": SAMPLE_RATE, "blocksize": 1024, "dtype": "int16",
+                  "channels": 1, "callback": callback}
+        resolved = self._resolve_input_device(sd, device)
+        if resolved is not None:
+            kwargs["device"] = resolved
+        return sd.InputStream(**kwargs)
+
+    def mic_test(self, params: dict) -> dict:
+        """麦克风自检：走和正式录音完全一样的采集链路，回读电平。
+
+        用来区分「代码没采到声音」和「麦克风本身没声音」——
+        Windows 里静音或选错输入设备时，采集到的是接近 -90dB 的纯静音。
+        """
+        try:
+            seconds = float(params.get("seconds", 2.0))
+        except (TypeError, ValueError):
+            seconds = 2.0
+        seconds = max(0.5, min(5.0, seconds))
+        try:
+            sd = importlib.import_module("sounddevice")
+        except ImportError as exc:
+            raise WorkerError("record_dependency_missing", "缺少 sounddevice 依赖") from exc
+        frames = []
+
+        def callback(indata, frame_count, time_info, status) -> None:
+            frames.append(indata.tobytes() if hasattr(indata, "tobytes") else bytes(indata))
+
+        try:
+            stream = self._open_input_stream(sd, callback, self.config.get("inputDevice"))
+            stream.start()
+            time.sleep(seconds)
+            stream.stop()
+            stream.close()
+        except Exception as exc:
+            raise WorkerError("mic_unavailable", f"无法启动麦克风：{exc}") from exc
+        raw = b"".join(frames)
+        if not raw:
+            return {"ok": False, "peak": 0.0, "rms": 0.0, "bytes": 0,
+                    "message": "没有采集到任何音频数据"}
+        samples = array("h")
+        samples.frombytes(raw[:len(raw) - (len(raw) % 2)])
+        if not samples:
+            return {"ok": False, "peak": 0.0, "rms": 0.0, "bytes": len(raw),
+                    "message": "采集到的音频为空"}
+        peak = max(abs(v) for v in samples) / 32768.0
+        rms = (sum(v * v for v in samples) / len(samples)) ** 0.5 / 32768.0
+        if peak < 0.005:
+            message = f"几乎没有声音（峰值 {peak * 100:.2f}%）：请检查 Windows 里的麦克风静音开关与输入音量，或换一个输入设备"
+        elif peak < 0.03:
+            message = f"声音偏小（峰值 {peak * 100:.2f}%）：说话离麦克风近一点，或调高输入音量"
+        else:
+            message = f"麦克风正常（峰值 {peak * 100:.1f}%，均方根 {rms * 100:.2f}%）"
+        return {"ok": True, "peak": peak, "rms": rms, "bytes": len(raw),
+                "durationSec": round(len(raw) / 2 / SAMPLE_RATE, 2), "message": message}
+
+    def mic_devices(self, params: dict) -> dict:
+        """列出所有输入设备并逐个实测电平。
+
+        Windows 上「默认麦克风」经常指向一个没有信号的端点，
+        这时必须让用户自己挑一个有声音的设备，而不是猜。
+        """
+        try:
+            sd = importlib.import_module("sounddevice")
+        except ImportError as exc:
+            raise WorkerError("record_dependency_missing", "缺少 sounddevice 依赖") from exc
+        seconds = 0.4
+        devices = []
+        try:
+            infos = list(sd.query_devices())
+        except Exception as exc:
+            raise WorkerError("mic_unavailable", f"无法枚举音频设备：{exc}") from exc
+        for index, info in enumerate(infos):
+            if int(info.get("max_input_channels", 0)) <= 0:
+                continue
+            entry = {"index": index, "name": str(info.get("name", "")), "peak": None, "error": None}
+            frames = []
+
+            def callback(indata, frame_count, time_info, status, sink=frames) -> None:
+                sink.append(indata.tobytes() if hasattr(indata, "tobytes") else bytes(indata))
+
+            try:
+                # 扫描用设备自己的原生采样率：有些端点不接受 16kHz，
+                # 用原生率才能测出它到底有没有信号。
+                rate = int(info.get("default_samplerate") or SAMPLE_RATE)
+                stream = sd.InputStream(device=index, samplerate=rate, blocksize=1024,
+                                        dtype="int16", channels=1, callback=callback)
+                stream.start()
+                time.sleep(seconds)
+                stream.stop()
+                stream.close()
+                raw = b"".join(frames)
+                samples = array("h")
+                samples.frombytes(raw[:len(raw) - (len(raw) % 2)])
+                entry["peak"] = (max(abs(v) for v in samples) / 32768.0) if samples else 0.0
+            except Exception as exc:
+                entry["error"] = str(exc)[:140]
+            devices.append(entry)
+        return {"devices": devices}
+
+    def warmup(self, params: dict) -> dict:
+        """提前把录音依赖 import 进来：首次按键不必等 1~2 秒的 portaudio 加载。"""
+        try:
+            sd = importlib.import_module("sounddevice")
+            importlib.import_module("soundfile")
+        except Exception as exc:
+            raise WorkerError("warmup_failed", f"录音依赖预热失败：{exc}") from exc
+        devices = []
+        try:
+            devices = [str(d.get("name", "")) for d in sd.query_devices()]
+        except Exception:
+            devices = []
+        return {"ok": True, "deviceCount": len(devices)}
+
     def status(self) -> dict:
         with self.state_lock:
             tts_status = self.tts.status() if self.tts is not None else {"available": False}
@@ -566,6 +732,12 @@ def dispatch(worker: VoiceWorker, request: dict) -> None:
             result = worker.start_record(params)
         elif method == "record.stop":
             result = worker.stop_record(params)
+        elif method == "warmup":
+            result = worker.warmup(params)
+        elif method == "mic.test":
+            result = worker.mic_test(params)
+        elif method == "mic.devices":
+            result = worker.mic_devices(params)
         elif method == "tts.speak":
             result = worker._speak(params, preview=False)
         elif method == "tts.preview":

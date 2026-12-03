@@ -81,7 +81,7 @@ class TTSCore:
     def __init__(self, config: dict | None = None, output_dir: str | Path | None = None) -> None:
         cfg = config or {}
         self.backend = str(cfg.get("backend", "auto") or "auto")
-        self.voice = str(cfg.get("voice", "") or "")
+        self.voice = str(cfg.get("voice", "") or "") or "Xiaoxiao"
         self.rate = float(cfg.get("rate", 1.0))
         self.volume = max(0, min(100, int(cfg.get("volume", 100))))
         self.edge_timeout = max(5.0, float(cfg.get("timeoutSec", 30)))
@@ -118,26 +118,28 @@ class TTSCore:
         import win32com.client
 
         voice = win32com.client.Dispatch("SAPI.SpVoice")
-        selected = None
         hint = VOICE_ALIASES.get(self.voice, self.voice).lower()
-        fallback = None
+        best = None
+        best_score = -1
         for token in voice.GetVoices():
             desc = str(token.GetDescription() or "")
             low = desc.lower()
+            # 在线音色归 Edge 通道；SAPI 只用本机可用的离线音色。
             if "online" in low or "在线" in desc:
                 continue
-            if fallback is None:
-                fallback = token
-            is_cn = ("zh-cn" in low or "chinese" in low or "中文" in desc or
-                     any(zh in desc for zh in VOICE_ALIASES))
-            if hint and (hint in low or any(zh == self.voice for zh in VOICE_ALIASES)):
-                if not is_cn or selected is None:
-                    selected = token
-                    if is_cn:
-                        break
-        selected = selected or fallback
-        if selected is not None:
-            voice.Voice = selected
+            score = 0
+            if "zh-cn" in low or "chinese" in low or "中文" in desc:
+                score += 1
+            if any(zh in desc for zh in VOICE_ALIASES):
+                score += 1
+            if "natural" in low:
+                score += 2
+            if hint and hint in low:
+                score += 4
+            if score > best_score:
+                best, best_score = token, score
+        if best is not None:
+            voice.Voice = best
         voice.Rate = sapi_rate(self.rate)
         voice.Volume = self.volume
         path = self._new_path(".wav")
@@ -202,9 +204,9 @@ class TTSCore:
             if self._cancelled.is_set():
                 raise RuntimeError("TTS 已取消")
             errors: list[str] = []
-            # auto 与显式 edge 失败都回退 SAPI；显式 sapi 失败不偷偷联网。
-            order = ["sapi"] if self.backend == "sapi" else (
-                ["edge", "sapi"] if self.backend == "edge" else ["sapi", "edge"])
+            # auto 与显式 edge 都先试 Edge 再回退 SAPI；显式 sapi 失败不偷偷联网。
+            # 顺序必须 Edge 在前：SAPI 只有系统本地音色，音质明显差于微软晓晓。
+            order = ["sapi"] if self.backend == "sapi" else ["edge", "sapi"]
             for name in order:
                 if self._cancelled.is_set():
                     raise RuntimeError("TTS 已取消")

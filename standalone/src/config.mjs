@@ -3,7 +3,7 @@ export const DEFAULTS = {
   api: { baseURL: 'https://api.openai.com/v1', model: 'gpt-4o-mini', vision: true, maxTokens: 512, timeoutSec: 60, imageFormat: 'image_url', keyEncrypted: '' },
   persona: '你是《幸福工厂》的游戏助手。回答简短、直接、用中文。',
   hotkeys: { clipboardAsk: 'alt+v', typeAsk: 'alt+x', toggleOverlay: 'ctrl+alt+h' },
-  voice: { enabled: true, backend: 'auto', voice: '', rate: 1.0, asrModel: 'small', maxRecordSec: 60 },
+  voice: { enabled: true, backend: 'auto', voice: 'Xiaoxiao', rate: 1.0, asrModel: 'small', maxRecordSec: 60, inputDevice: '' },
   auto: { enabled: true, consent: false, intervalSec: 60, idleSec: 5, anyWindow: false, games: [], maxPerHour: 60 },
   overlay: { width: 340, height: 360 },
   memory: { limit: 3 },
@@ -22,9 +22,18 @@ export function deepMerge(base, patch) {
   return out;
 }
 
+// 旧版本没有音色选项，存档里 voice.voice 是空串。空值回落到默认音色，
+// 不能当成非法配置——否则整个配置被判损坏，用户的 API Key 会一起丢。
+function normalizeVoice(config) {
+  if (typeof config.voice?.voice !== 'string' || !config.voice.voice.trim()) {
+    config.voice.voice = DEFAULTS.voice.voice;
+  }
+  return config;
+}
+
 export function validateConfig(input) {
   const errors = [];
-  const c = deepMerge(DEFAULTS, input);
+  const c = normalizeVoice(deepMerge(DEFAULTS, input));
   if (c.schemaVersion !== 1) errors.push('schemaVersion 必须为 1');
   if (!str(c.api.baseURL, 2048) || !/^https?:\/\//i.test(c.api.baseURL)) errors.push('API baseURL 无效');
   if (!str(c.api.model, 200) || !c.api.model.trim()) errors.push('模型名不能为空');
@@ -37,8 +46,10 @@ export function validateConfig(input) {
   for (const k of ['clipboardAsk', 'typeAsk', 'toggleOverlay']) if (!str(c.hotkeys[k], 100)) errors.push(`热键 ${k} 无效`);
   if (typeof c.voice.enabled !== 'boolean') errors.push('voice.enabled 必须为布尔值');
   if (!['auto', 'sapi', 'edge'].includes(c.voice.backend)) errors.push('语音后端无效');
+  if (!str(c.voice.voice, 100) || !c.voice.voice.trim()) errors.push('音色无效');
   if (![0.5, 0.8, 1.0, 1.2, 1.5, 2.0].includes(c.voice.rate)) errors.push('语速无效');
   if (!Number.isInteger(c.voice.maxRecordSec) || !finite(c.voice.maxRecordSec, 5, 300)) errors.push('录音时长越界');
+  if (!str(c.voice.inputDevice, 100)) errors.push('麦克风设备标识无效');
   if (typeof c.auto.enabled !== 'boolean' || typeof c.auto.consent !== 'boolean' || typeof c.auto.anyWindow !== 'boolean') errors.push('自动发言开关类型错误');
   if (!Number.isInteger(c.auto.intervalSec) || !finite(c.auto.intervalSec, 15, 3600)) errors.push('自动发言间隔越界');
   if (!finite(c.auto.idleSec, 0, 300)) errors.push('空闲阈值越界');

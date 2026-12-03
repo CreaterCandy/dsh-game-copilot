@@ -38,3 +38,6 @@ reply_*.wav
 _shot.b64
 _askbody.json
 _probe_free.py
+
+# 独立版本地录音/自检临时产物
+standalone/tmp/

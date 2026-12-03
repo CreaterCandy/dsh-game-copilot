@@ -1,4 +1,4 @@
-param([switch]$NoVoice)
+param([switch]$NoVoice, [switch]$NoModel)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $data = Join-Path $env:APPDATA 'GamePetCopilot'
@@ -42,6 +42,14 @@ if ($LASTEXITCODE -ne 0) { throw 'pip upgrade failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'dependency installation failed.' }
 & $python -c "import sounddevice, faster_whisper, soundfile; print('voice dependencies OK')"
 if ($LASTEXITCODE -ne 0) { throw 'voice import verification failed.' }
+if (-not $NoModel) {
+  Write-Output 'Downloading and verifying ASR model (small, about 484 MB)...'
+  & (Join-Path $PSScriptRoot 'fetch-model.ps1') -Name small
+  if ($LASTEXITCODE -ne 0) { throw 'ASR model installation failed. Re-run setup.ps1 to resume.' }
+} else {
+  Write-Output 'NoModel: skipped ASR model download. Download it later with tools/fetch-model.ps1.'
+}
 $runtimePath = Join-Path $data 'runtime-path.json'
-@{ python = $pythonw; version = '3.12'; updatedAt = (Get-Date).ToString('o') } | ConvertTo-Json | Set-Content -LiteralPath $runtimePath -Encoding UTF8
+$runtimeJson = @{ python = $pythonw; version = '3.12'; model = 'small'; modelReady = -not $NoModel; updatedAt = (Get-Date).ToString('o') } | ConvertTo-Json
+[IO.File]::WriteAllText($runtimePath, $runtimeJson, [Text.UTF8Encoding]::new($false))
 Write-Output "Voice runtime ready: $pythonw"

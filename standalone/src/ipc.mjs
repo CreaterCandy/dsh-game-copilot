@@ -7,6 +7,8 @@ const validators = {
   'config:set': p => isObj(p) && (!('apiKey' in p) || text(p.apiKey, 10000)),
   'ask:submit': p => isObj(p) && ['type', 'voice', 'auto'].includes(p.mode) && text(p.text || '', 12000),
   'overlay:set-position': p => isObj(p) && Number.isFinite(p.x) && Number.isFinite(p.y),
+  'overlay:set-hit-rects': p => isObj(p) && ['pet', 'askbar'].every(k => p[k] === null || (isObj(p[k]) && ['x','y','w','h'].every(n => Number.isFinite(p[k][n])))),
+  'overlay:set-dragging': p => isObj(p) && typeof p.active === 'boolean',
   'auto:set-paused': p => isObj(p) && (p.minutes === 0 || (Number.isInteger(p.minutes) && p.minutes > 0 && p.minutes <= 1440)),
   'tts:preview': p => p === undefined || isObj(p),
   'logs:get': p => p === undefined || (isObj(p) && Number.isInteger(p.tail) && p.tail > 0 && p.tail <= 1000),

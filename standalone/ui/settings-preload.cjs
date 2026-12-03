@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld('copilot', {
   getState: () => ipcRenderer.invoke('state:get'),
   setAutoPaused: minutes => ipcRenderer.invoke('auto:set-paused', { minutes }),
   previewTts: () => ipcRenderer.invoke('tts:preview'),
+  micTest: seconds => ipcRenderer.invoke('mic:test', { seconds }),
+  micDevices: () => ipcRenderer.invoke('mic:devices'),
   getLogs: tail => ipcRenderer.invoke('logs:get', { tail }),
   quit: () => ipcRenderer.invoke('app:quit'),
   onState: cb => { const fn = (_e, s) => cb(s); ipcRenderer.on('state:changed', fn); return () => ipcRenderer.removeListener('state:changed', fn); },

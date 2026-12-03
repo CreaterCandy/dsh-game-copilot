@@ -9,8 +9,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 export class CaptureError extends Error { constructor(code, message) { super(message); this.code = code; } }
 
 export class CaptureService {
-  constructor({ root = path.resolve(here, '..'), ownPid = process.pid, logger, electron = null } = {}) {
-    this.root = root; this.ownPid = ownPid; this.log = logger; this.electron = electron;
+  constructor({ root = path.resolve(here, '..'), ownPid = process.pid, logger, electron = null, python = null } = {}) {
+    this.root = root; this.ownPid = ownPid; this.log = logger; this.electron = electron; this.python = python;
   }
   async ps(script, args = [], timeout = 15000) {
     try {
@@ -24,6 +24,35 @@ export class CaptureService {
     m.isOwnProcess = Number(m.pid) === this.ownPid;
     return m;
   }
+  /**
+   * 轻量前台查询：只要句柄 / 进程 / 位置 / 标题。
+   * win-meta.ps1 要 1.4 秒以上（UIAutomation + CIM 祖先遍历），
+   * 抢焦点这种关键路径上等不起，这里走 Python ctypes（约 200ms），
+   * 没有 Python 时退回同样跳过重活的 win-fg.ps1（约 700ms）。
+   */
+  async fgMeta() {
+    if (this.python) {
+      try {
+        const { stdout } = await run(this.python, [path.join(this.root, 'runtime', 'fg_query.py')], { windowsHide: true, timeout: 8000, maxBuffer: 1024 * 1024 });
+        const m = JSON.parse(stdout.replace(/^\uFEFF/, '').trim());
+        if (m && m.ok !== false && Number.isSafeInteger(Number(m.hwnd))) return this._normalizeFg(m);
+      } catch (e) { this.log?.warn('capture', 'fg_query_failed', { error: e.message }); }
+    }
+    const m = await this.ps('win-fg.ps1');
+    if (!m || !Number.isSafeInteger(Number(m.hwnd))) throw new CaptureError('capture-unavailable', '无法获取前台窗口');
+    return this._normalizeFg(m);
+  }
+  _normalizeFg(m) {
+    m.hwnd = Number(m.hwnd); m.pid = Number(m.pid);
+    m.rect = { x: Number(m.rect?.x || 0), y: Number(m.rect?.y || 0), width: Number(m.rect?.width || 0), height: Number(m.rect?.height || 0) };
+    m.minimized = !!m.minimized;
+    m.isOwnProcess = m.pid === this.ownPid;
+    // 记住最近一次「不是自己」的前台窗口：小窗抢焦点之后，
+    // 还能退回到这个窗口去补拍画面。
+    if (!m.isOwnProcess) this._lastForeignMeta = { ...m };
+    return m;
+  }
+  lastForeignMeta() { return this._lastForeignMeta || null; }
   async capture(hwnd) {
     const result = await this.ps('win-capture.ps1', ['-Hwnd', String(hwnd)], 30000);
     if (!result?.ok || !result.base64 || !result.width || !result.height) throw new CaptureError('capture-unavailable', result?.error || '窗口捕获返回空数据');
@@ -31,8 +60,24 @@ export class CaptureService {
     if (bytes.length < 100 || bytes.length > 12 * 1024 * 1024) throw new CaptureError('capture-unavailable', '截图大小非法');
     return { bytes, width: result.width, height: result.height, dataUrl: `data:${result.mime || 'image/jpeg'};base64,${result.base64}`, hash: crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 16) };
   }
+  /** PrintWindow 对 DirectX/Vulkan 游戏经常只返回黑屏，这里识别出来好退回桌面裁剪。 */
+  looksBlank(bytes) {
+    try {
+      const { nativeImage } = this.electron || {};
+      if (!nativeImage) return false;
+      const image = nativeImage.createFromBuffer(bytes);
+      const size = image.getSize();
+      if (!size.width || !size.height) return true;
+      const bitmap = image.toBitmap();
+      if (!bitmap || !bitmap.length) return true;
+      const step = Math.max(4, Math.floor((size.width * size.height) / 3000) * 4);
+      let total = 0, count = 0;
+      for (let i = 0; i + 2 < bitmap.length; i += step) { total += bitmap[i] + bitmap[i + 1] + bitmap[i + 2]; count += 3; }
+      return count > 0 && (total / count) < 10;
+    } catch { return false; }
+  }
   async assertForeground(hwnd, rect) {
-    const now = await this.meta();
+    const now = await this.fgMeta();
     const changed = Number(now.hwnd) !== Number(hwnd) || now.minimized || now.isOwnProcess || (rect && (now.rect.x !== rect.x || now.rect.y !== rect.y || now.rect.width !== rect.width || now.rect.height !== rect.height));
     if (changed) throw new CaptureError('foreground-changed', '捕获期间前台窗口已变化，已丢弃本轮画面');
     return now;
@@ -45,17 +90,45 @@ export class CaptureService {
       if (!this.electron) throw primaryError;
       image = await this.fallback(hwnd, rect);
     }
+    if (this.looksBlank(image.bytes) && this.electron) image = await this.fallback(hwnd, rect);
     await this.assertForeground(hwnd, rect);
     this.log?.info('capture', 'captured', { width: image.width, height: image.height, bytes: image.bytes.length, hash: image.hash });
     return image;
   }
-  async fallback(hwnd, rect) {
+  /**
+   * 抢焦点之前先把当前前台窗口画面抓下来。
+   * 小窗一旦拿到焦点，前台窗口就变成它自己，事后再查就只剩自己。
+   */
+  async prefetchForeground(meta = null) {
+    const m = meta || await this.fgMeta();
+    if (!m || m.isOwnProcess || m.minimized) return null;
+    if (!m.rect.width || !m.rect.height) return null;
+    await this.assertForeground(m.hwnd, m.rect);
+    let image;
+    try { image = await this.capture(m.hwnd); }
+    catch (primaryError) {
+      if (!this.electron) throw primaryError;
+      image = await this.fallback(m.hwnd, m.rect, { keepFocus: true });
+    }
+    if (this.looksBlank(image.bytes) && this.electron) image = await this.fallback(m.hwnd, m.rect, { keepFocus: true });
+    this.log?.info('capture', 'prefetched', { width: image.width, height: image.height, bytes: image.bytes.length, hash: image.hash });
+    return image;
+  }
+  async fallback(hwnd, rect, { keepFocus = false } = {}) {
     const { desktopCapturer, screen, nativeImage, BrowserWindow } = this.electron;
     const ownWindows = BrowserWindow ? BrowserWindow.getAllWindows().filter(w => !w.isDestroyed()) : [];
     const visibility = ownWindows.map(w => w.isVisible());
-    ownWindows.forEach(w => w.hide());
+    // 打字提问时用户正在小窗输入框里打字：hide() 会把键盘焦点让给别的窗口，
+    // 所以 keepFocus 模式改成「临时全透明」——窗口保持聚焦，却不出现在屏幕捕获里。
+    const dim = keepFocus
+      ? (w) => { try { w.setOpacity(0); } catch { /* 不支持就当没隐藏 */ } }
+      : (w) => { try { w.hide(); } catch { /* ignore */ } };
+    const restore = keepFocus
+      ? (w, i) => { if (visibility[i] && !w.isDestroyed()) { try { w.setOpacity(1); } catch { /* ignore */ } } }
+      : (w, i) => { if (visibility[i] && !w.isDestroyed()) w.show(); };
+    ownWindows.forEach(dim);
     try {
-      await new Promise(r => setTimeout(r, 80));
+      await new Promise(r => setTimeout(r, keepFocus ? 140 : 80));
       const displays = screen.getAllDisplays();
       let best = null, area = 0;
       for (const d of displays) {
@@ -77,6 +150,6 @@ export class CaptureService {
       const bytes = cropped.toJPEG(80);
       if (!bytes.length) throw new CaptureError('capture-unavailable', '屏幕裁剪为空');
       return { bytes, width: cropped.getSize().width, height: cropped.getSize().height, dataUrl: `data:image/jpeg;base64,${bytes.toString('base64')}`, hash: crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 16) };
-    } finally { ownWindows.forEach((w, i) => { if (visibility[i] && !w.isDestroyed()) w.show(); }); }
+    } finally { ownWindows.forEach((w, i) => restore(w, i)); }
   }
 }

@@ -19,7 +19,7 @@ WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 HC_ACTION = 0
 VK_CAPITAL = 0x14
-MODIFIER_VKS = {0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0x5B, 0x5C}
+CAPS_HOLD_SEC = 0.30
 DOWN_MESSAGES = {WM_KEYDOWN, WM_SYSKEYDOWN}
 UP_MESSAGES = {WM_KEYUP, WM_SYSKEYUP}
 
@@ -99,11 +99,13 @@ class CapsLockHook:
         self.writer = writer
         self.parent = parent
         self.shutdown = threading.Event()
-        self._state_lock = threading.Lock()
-        self._mods_down: set[int] = set()
+        self._state_lock = threading.RLock()
         self._caps_down = False
-        self._suppressed = False
+        self._suppressed = False  # 协议兼容字段；新版不再吞修饰键。
         self._ptt_active = False
+        self._caps_timer = None
+        self._caps_down_message = None
+        self._caps_down_data = None
         self._event_seq = 0
         self._hook = None
         self._user32 = None
@@ -116,66 +118,75 @@ class CapsLockHook:
         with self._state_lock:
             self._event_seq += 1
             event_id = f"ptt-{self._event_seq}"
-        self.writer.send({"id": f"evt-{event_id}", "type": event_type, "ts": now_ms(),
-                          "payload": {"eventId": event_id, "monotonicNs": time.monotonic_ns(),
-                                      **payload}})
+            self.writer.send({"id": f"evt-{event_id}", "type": event_type, "ts": now_ms(),
+                              "payload": {"eventId": event_id, "monotonicNs": time.monotonic_ns(),
+                                          **payload}})
 
-    def _reset_suppression(self) -> None:
-        if not self._suppressed:
-            return
-        if self._mods_down or self._caps_down:
-            return
-        self._suppressed = False
-        self._event("ptt.suppression_cleared")
+    def _caps_hold_elapsed(self) -> None:
+        with self._state_lock:
+            if not self._caps_down or self._ptt_active or self.shutdown.is_set():
+                return
+            self._ptt_active = True
+            self._event("ptt.down")
 
-    def _handle_key(self, vk: int, is_down: bool) -> bool:
-        """返回 True 表示吞键。状态只在低级钩子线程内修改。"""
-        if vk == VK_CAPITAL:
+    def _handle_caps(self, message: int, data: "KBDLLHOOKSTRUCT") -> str:
+        """CapsLock 短按回放为正常切换，长按转为 PTT。"""
+        is_down = message in DOWN_MESSAGES
+        with self._state_lock:
             if is_down:
-                if self._caps_down or self._suppressed or self._ptt_active:
-                    self._caps_down = True
-                    return True
+                if self._caps_down:
+                    return "swallow"  # 自动重复不触发第二次。
                 self._caps_down = True
-                self._ptt_active = True
-                self._event("ptt.down")
-            else:
-                was_down = self._caps_down
-                self._caps_down = False
-                if self._ptt_active:
-                    self._ptt_active = False
-                    self._event("ptt.up", reason="caps_up")
-                elif was_down or self._suppressed:
-                    self._reset_suppression()
-                # 即使未跟踪到 down，CapsLock up 也永不上报、永不穿透。
-            return True
+                self._ptt_active = False
+                self._caps_down_message = message
+                self._caps_down_data = (data.vkCode, data.scanCode, data.flags,
+                                        data.time, data.dwExtraInfo)
+                self._caps_timer = threading.Timer(CAPS_HOLD_SEC, self._caps_hold_elapsed)
+                self._caps_timer.daemon = True
+                self._caps_timer.start()
+                return "swallow"
 
-        if vk in MODIFIER_VKS:
-            if is_down:
-                self._mods_down.add(vk)
-                if not self._ptt_active and not self._suppressed:
-                    self._suppressed = True
-                    self._event("ptt.suppressed", reason="modifier")
-                if self._suppressed and not self._ptt_active:
-                    return True
-            else:
-                self._mods_down.discard(vk)
-                if self._suppressed and not self._ptt_active:
-                    self._reset_suppression()
-                    return True
-        return False
+            if not self._caps_down:
+                return "pass"  # 没跟踪到 down（例如钩子刚启动）时不影响系统。
+            timer = self._caps_timer
+            self._caps_timer = None
+            if timer:
+                timer.cancel()
+            self._caps_down = False
+            if self._ptt_active:
+                self._ptt_active = False
+                self._event("ptt.up", reason="caps_up")
+                return "swallow"
+            return "replay"  # 短按：把原始 down/up 交还系统，正常切换大小写。
+
+    def _replay_caps_tap(self, up_message: int, up_lparam: int) -> None:
+        """仅在当前 hook 回调内回放，不合成全局按键、不产生递归。"""
+        down_message = self._caps_down_message
+        down_data = self._caps_down_data
+        self._caps_down_message = None
+        self._caps_down_data = None
+        if down_message is None or down_data is None:
+            return
+        replayed = KBDLLHOOKSTRUCT(*down_data)
+        self._user32.CallNextHookEx(self._hook, down_message, 0, ctypes.addressof(replayed))
+        self._user32.CallNextHookEx(self._hook, up_message, 0, up_lparam)
 
     def _hook_proc(self, n_code: int, w_param: int, l_param: int) -> int:
         if n_code == HC_ACTION:
             data = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
             if w_param in DOWN_MESSAGES or w_param in UP_MESSAGES:
                 try:
-                    if self._handle_key(data.vkCode, w_param in DOWN_MESSAGES):
-                        return 1
+                    if data.vkCode == VK_CAPITAL:
+                        action = self._handle_caps(w_param, data)
+                        if action == "swallow":
+                            return 1
+                        if action == "replay":
+                            self._replay_caps_tap(w_param, l_param)
+                            return 1
+                    # Ctrl/Shift/Alt/C/V 等一律放行，绝不吞键。
                 except Exception as exc:
                     log("hook_event_error", error=repr(exc))
-                    # 出错时吞 CapsLock，避免在 PTT 中途翻转大小写。
-                    if data.vkCode == VK_CAPITAL:
-                        return 1
+                    # Hook 自身异常时以恢复系统键盘行为为优先。
         return self._user32.CallNextHookEx(self._hook, n_code, w_param, l_param)
 
     def install(self) -> bool:
@@ -239,6 +250,9 @@ class CapsLockHook:
                 if result in (0, -1):
                     break
         finally:
+            if self._caps_timer:
+                self._caps_timer.cancel()
+                self._caps_timer = None
             if self._hook:
                 self._user32.UnhookWindowsHookEx(self._hook)
                 self._hook = None

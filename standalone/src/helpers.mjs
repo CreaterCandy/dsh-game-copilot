@@ -39,7 +39,9 @@ export class JsonlProcess extends EventEmitter {
     }
   }
   request(method, params = {}, timeout = 10000) {
-    return new Promise((resolve, reject) => {
+    // 子进程刚拉起时 stdin 可能还没连上。这里先等它就绪，
+    // 否则「启动后第一次按键」的请求会直接被判成「未运行」而丢掉。
+    return this._waitWritable(Math.min(timeout, 8000)).then(() => new Promise((resolve, reject) => {
       if (!this.child?.stdin?.writable) return reject(new Error(`${this.name} 未运行`));
       const id = `${this.name}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
       const timer = setTimeout(() => { this.off('message', listener); reject(new Error(`${method} 超时`)); }, timeout);
@@ -50,6 +52,18 @@ export class JsonlProcess extends EventEmitter {
       };
       this.on('message', listener);
       this.child.stdin.write(JSON.stringify({ id, method, params, ts: Date.now() }) + '\n', e => { if (e) { clearTimeout(timer); this.off('message', listener); reject(e); } });
+    }));
+  }
+  _waitWritable(budget) {
+    const deadline = Date.now() + budget;
+    return new Promise((resolve, reject) => {
+      const tick = () => {
+        if (this.child?.stdin?.writable) return resolve();
+        if (this.stopped) return reject(new Error(`${this.name} 已停止`));
+        if (Date.now() >= deadline) return reject(new Error(`${this.name} 启动超时`));
+        setTimeout(tick, 40);
+      };
+      tick();
     });
   }
   _heartbeat() {

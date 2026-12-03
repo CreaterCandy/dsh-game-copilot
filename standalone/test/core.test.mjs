@@ -10,6 +10,8 @@ import { SecretStore } from '../src/secrets.mjs';
 import { redact } from '../src/log.mjs';
 import { LlmClient, LlmError } from '../src/llm.mjs';
 import { AutoSpeaker } from '../src/auto.mjs';
+import { AskService } from '../src/ask.mjs';
+import { BubbleState } from '../src/bubble.mjs';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'gpc-test-'));
 test('配置深合并与校验', () => {
@@ -46,6 +48,51 @@ test('模型请求格式、重试与空响应错误', async () => {
   assert.equal(r.text,'你好'); assert.equal(calls,1); assert.equal(body.messages.at(-1).content[1].type,'image_url');
   globalThis.fetch=async()=>new Response(JSON.stringify({choices:[]}),{status:200});
   await assert.rejects(()=>llm.chat({messages:[]}),e=>e instanceof LlmError&&e.code==='invalid_response');
+});
+test('文字问答不截屏且错误气泡不被收尾清空', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  let captureCalls = 0;
+  const capture = { meta: async () => { captureCalls++; throw new Error('type 模式不应截屏'); } };
+  const success = new AskService({ llm: { chat: async () => ({ text: '回答', usage: {} }) }, capture,
+    getConfig: () => cfg, getText: async () => '', logger: null });
+  const states = []; success.on('state', s => states.push(s));
+  const result = await success.submit({ mode: 'type', text: '你好' });
+  assert.equal(result.text, '回答'); assert.equal(captureCalls, 0);
+  assert.equal(states.at(-1).bubble, '回答'); assert.equal(states.at(-1).bubbleKind, 'answer');
+
+  const failure = new AskService({ llm: { chat: async () => { throw new Error('模型离线'); } }, capture,
+    getConfig: () => cfg, getText: async () => '', logger: null });
+  const failedStates = []; failure.on('state', s => failedStates.push(s));
+  await assert.rejects(() => failure.submit({ mode: 'type', text: '你好' }), /模型离线/);
+  assert.equal(failedStates.at(-1).askStatus, 'idle');
+  assert.equal(failedStates.at(-1).bubbleKind, 'error');
+  assert.match(failedStates.at(-1).bubble, /模型离线/);
+});
+test('打字问答直接使用主进程预取的截图，不再临时截屏', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  let captureCalls = 0, received = null;
+  const capture = { meta: async () => { captureCalls++; throw new Error('不应再截屏'); } };
+  const service = new AskService({ llm: { chat: async ({ image }) => { received = image; return { text: '看图回答', usage: {} }; } }, capture,
+    getConfig: () => cfg, getText: async () => '', logger: null });
+  const shot = { dataUrl: 'data:image/jpeg;base64,AAA', bytes: 3, width: 10, height: 10 };
+  const result = await service.submit({ mode: 'type', text: '这是什么', image: shot });
+  assert.equal(result.text, '看图回答');
+  assert.equal(received, shot); assert.equal(captureCalls, 0);
+});
+test('气泡状态不会被缺少 bubble 的状态更新清空', () => {
+  const bubble = new BubbleState({ autoHideMs: 0 });
+  bubble.patch({ bubble: '这是一段很长的回答', bubbleKind: 'answer' });
+  assert.equal(bubble.snapshot().bubble, '这是一段很长的回答');
+  // 语音播放期间会连续推送 voiceStatus，这些补丁都不带 bubble。
+  bubble.patch({ voiceStatus: 'speaking' });
+  bubble.patch({ askStatus: 'idle' });
+  assert.equal(bubble.snapshot().bubble, '这是一段很长的回答');
+  assert.equal(bubble.snapshot().bubbleKind, 'answer');
+  // 新的提问才覆盖旧气泡。
+  bubble.patch({ bubble: '正在思考…', bubbleKind: 'info' });
+  assert.equal(bubble.snapshot().bubble, '正在思考…');
+  bubble.patch({ bubble: '' });
+  assert.equal(bubble.snapshot().bubble, '');
 });
 test('自动发言隐私门禁', async () => {
   const cfg=structuredClone(DEFAULTS); cfg.auto.consent=true; cfg.auto.games=['game.exe'];

@@ -1,7 +1,14 @@
 {
   "small": {
     "source": "Systran/faster-whisper-small",
+    "mirrorBase": "https://hf-mirror.com/Systran/faster-whisper-small/resolve",
     "snapshot": "536b0662742c02347bc0e980a01041f333bce120",
+    "archive": {
+      "assetApi": "https://api.github.com/repos/CreaterCandy/dsh-game-copilot/releases/assets/790812141",
+      "name": "dsh-game-copilot-model-small.zip",
+      "size": 446459006,
+      "sha256": "455a9dbbd348e28e27988148bea27c2ce4756cd095ddbf71a4b3761a51baa9cc"
+    },
     "files": {
       "config.json": {"sha256": "b55496ac7940a7ae47d2c01eab40edfd8701feec1229d9cce3b40014383fb828", "size": 2370},
       "model.bin": {"sha256": "3e305921506d8872816023e4c273e75d2419fb89b24da97b4fe7bce14170d671", "size": 483546902},

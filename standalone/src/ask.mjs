@@ -26,9 +26,15 @@ export class AskService extends EventEmitter {
       if (mode !== 'auto' && !prompt) throw new Error('请输入问题');
       let shot = image;
       if (!shot && cfg.api.vision && mode !== 'voice') {
-        const meta = await this.capture.meta();
-        if (meta.isOwnProcess) throw new Error('当前焦点是助理窗口，请切回游戏后再问');
-        shot = await this.capture.allowedCapture({ hwnd: meta.hwnd, rect: meta.rect });
+        if (mode === 'type') {
+          // 打字提问时焦点已经在小窗上，事后再抓前台只能抓到自己。
+          // 画面由主进程在抢焦点之前预取，这里拿不到就退回纯文字回答。
+          this.emit('notice', '未能获取当前画面，已按纯文字回答');
+        } else {
+          const meta = await this.capture.meta();
+          if (meta.isOwnProcess) throw new Error('当前焦点是助理窗口，请切回游戏后再问');
+          shot = await this.capture.allowedCapture({ hwnd: meta.hwnd, rect: meta.rect });
+        }
       }
       if (mode === 'auto' && !shot) throw new Error('自动发言需要有效画面');
       const messages = [...this.history, { role: 'user', content: prompt || '观察当前画面，给出一条简短、可操作的《幸福工厂》提示；如果无需打扰就不要重复建议。' }];
@@ -47,6 +53,12 @@ export class AskService extends EventEmitter {
       this._set('idle', { bubble: message, bubbleKind: 'error' });
       this.emit('error', { mode, code: e.code || 'ask-failed', message });
       throw e;
-    } finally { if (this.current === run) { this.current = null; this._set('idle'); } }
+    } finally {
+      if (this.current === run) {
+        this.current = null;
+        // 成功时保留 speaking；失败时保留 idle + 错误气泡，避免刚显示就被清空。
+        if (this.status === 'thinking') this._set('idle');
+      }
+    }
   }
 }

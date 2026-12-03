@@ -12,6 +12,7 @@ import { CaptureService } from './capture.mjs';
 import { AskService } from './ask.mjs';
 import { AutoSpeaker } from './auto.mjs';
 import { createHelpers } from './helpers.mjs';
+import { BubbleState } from './bubble.mjs';
 import { registerIpc } from './ipc.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -21,10 +22,30 @@ const logger = new Logger(paths.log);
 for (const dir of [paths.data, paths.local, paths.tmp, paths.models]) fs.mkdirSync(dir, { recursive: true });
 let config, state, secrets, llm, capture, ask, auto, helpers, tray, settingsWindow, overlayWindow;
 let apiKey = '', shuttingDown = false;
+let overlayHitRects = { pet: null, askbar: null }, overlayDragging = false, overlayInputOpen = false, modelManifest = null;
+// 气泡文案必须由主进程持有：只跟着单次事件传递的话，
+// 后续任何一次不带 bubble 的状态更新都会把气泡清掉，
+// 表现就是「语音还在念，文字却先消失了」。
+const bubbleState = new BubbleState({ autoHideMs: 12000, onChange: () => emitState({}) });
+let lastAnswer = '';
+let typeShotSeq = 0, typeShotTask = null, typeShotImage = null;
 
 function publicConfig() { const c=structuredClone(config); delete c.api.keyEncrypted; c.apiKeySet=!!apiKey; return c; }
+function asrModelReady() {
+  try {
+    if (!modelManifest) modelManifest = JSON.parse(fs.readFileSync(path.join(assetRoot, 'runtime', 'model-manifest.json'), 'utf8'));
+    const entry = modelManifest[config.voice.asrModel];
+    if (!entry) return false;
+    return Object.entries(entry.files).every(([name, f]) => {
+      try { return fs.statSync(path.join(paths.models, config.voice.asrModel, name)).size === Number(f.size); }
+      catch { return false; }
+    });
+  } catch { return false; }
+}
 function emitState(patch = {}) {
-  const s = { ...state.state, ...patch, configReady: true, pythonAvailable: !!helpers?.available, helpers: { system: helpers?.system?.health || 'disabled', voice: helpers?.voice?.health || 'stopped' } };
+  bubbleState.patch(patch);
+  if (typeof patch.lastAnswer === 'string' && patch.lastAnswer) lastAnswer = patch.lastAnswer;
+  const s = { ...state.state, ...patch, ...bubbleState.snapshot(), lastAnswer, configReady: true, pythonAvailable: !!helpers?.available, asrModelReady: asrModelReady(), helpers: { system: helpers?.system?.health || 'disabled', voice: helpers?.voice?.health || 'stopped' } };
   for (const win of [settingsWindow, overlayWindow]) win?.webContents.send('state:changed', s);
 }
 function sendStatus(message, error=false) { settingsWindow?.webContents.send('settings:status', { message, error }); }
@@ -35,7 +56,7 @@ function registerHotkeys() {
     try {
       const ok = globalShortcut.register(key, async () => {
         if (name === 'clipboardAsk') { try { await ask.submit({ mode:'clipboard' }); } catch {} }
-        if (name === 'typeAsk') { overlayWindow?.webContents.send('overlay:command', { type:'show-type' }); if (!overlayWindow?.isVisible()) overlayWindow?.show(); }
+        if (name === 'typeAsk') openTypeAsk();
         if (name === 'toggleOverlay') toggleOverlay();
       });
       if (!ok) { logger.error('hotkeys','register_failed',{name,key}); sendStatus(`热键 ${key} 注册失败，可能被其他软件占用`,true); }
@@ -47,6 +68,49 @@ function toggleOverlay() {
   if (overlayWindow.isVisible()) overlayWindow.hide(); else { clampOverlay(); overlayWindow.show(); }
   state.patch({ overlay: { visible: overlayWindow.isVisible() } }); emitState();
 }
+function setOverlayMousePassthrough(enabled) {
+  if (!overlayWindow || overlayWindow.isDestroyed()) return;
+  overlayWindow.setIgnoreMouseEvents(enabled);
+}
+function syncOverlayMouse() {
+  if (!overlayWindow || overlayWindow.isDestroyed() || !overlayWindow.isVisible()) return;
+  const interactive = overlayDragging || overlayInputOpen;
+  if (!interactive) {
+    const b = overlayWindow.getBounds(), p = screen.getCursorScreenPoint();
+    const inside = r => r && r.w > 0 && r.h > 0 && p.x >= b.x + r.x && p.x < b.x + r.x + r.w && p.y >= b.y + r.y && p.y < b.y + r.y + r.h;
+    const hit = inside(overlayHitRects.pet) || inside(overlayHitRects.askbar);
+    overlayWindow.setIgnoreMouseEvents(!hit);
+    return;
+  }
+  overlayWindow.setIgnoreMouseEvents(false);
+}
+async function openTypeAsk() {
+  if (!overlayWindow) return;
+  // 先记住当前前台窗口再让小窗抢焦点：小窗一旦聚焦，前台就变成它自己，
+  // 事后无论怎么查都只能看到自己，截图功能就废了。
+  const meta = await capture.fgMeta().catch(e => { logger.warn('capture', 'fg_failed', { error: e.message }); return null; });
+  const target = (meta && !meta.isOwnProcess) ? meta : capture.lastForeignMeta();
+  overlayInputOpen = true;
+  setOverlayMousePassthrough(false);
+  overlayWindow.setFocusable(true);
+  if (!overlayWindow.isVisible()) overlayWindow.show();
+  overlayWindow.focus();
+  overlayWindow.webContents.send('overlay:command', { type:'show-type' });
+  if (target) startTypeShot(target);
+}
+function startTypeShot(meta) {
+  const seq = ++typeShotSeq;
+  typeShotTask = capture.prefetchForeground(meta)
+    .then(img => { if (seq === typeShotSeq) typeShotImage = img; return img; })
+    .catch(e => { logger.warn('capture', 'type_prefetch_failed', { error: e.message }); if (seq === typeShotSeq) typeShotImage = null; return null; });
+}
+async function takeTypeShot() {
+  const task = typeShotTask;
+  if (task) { try { await task; } catch { /* 预取失败就退回纯文字回答 */ } }
+  const image = typeShotImage;
+  typeShotImage = null; typeShotTask = null;
+  return image;
+}
 function clampOverlay() {
   if (!overlayWindow) return;
   const b=overlayWindow.getBounds(), displays=screen.getAllDisplays();
@@ -56,7 +120,7 @@ function clampOverlay() {
 function saveConfig(patch={}) {
   const next=structuredClone(config);
   for(const [k,v] of Object.entries(patch)) {
-    if(k==='apiKey') { if(v) apiKey=secrets.encrypt(v); else apiKey=''; next.api.keyEncrypted=apiKey; }
+    if(k==='apiKey') { apiKey = v ? String(v).trim() : ''; next.api.keyEncrypted = apiKey ? secrets.encrypt(apiKey) : ''; }
     else if(v&&typeof v==='object'&&!Array.isArray(v)) Object.assign(next[k],v);
     else next[k]=v;
   }
@@ -76,6 +140,7 @@ function configureWindows() {
   overlayWindow=new BrowserWindow({width:config.overlay.width,height:config.overlay.height,x:Number.isFinite(saved.x)?saved.x:undefined,y:Number.isFinite(saved.y)?saved.y:undefined,transparent:true,frame:false,resizable:false,alwaysOnTop:true,skipTaskbar:true,show:saved.visible!==false,webPreferences:{...common,preload:path.join(root,'ui','overlay','preload.cjs')}});
   overlayWindow.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true});
   overlayWindow.setFocusable(false);
+  setOverlayMousePassthrough(true);
   overlayWindow.loadFile(path.join(root,'ui','overlay','overlay.html'));
   overlayWindow.on('closed',()=>{overlayWindow=null;});
   overlayWindow.webContents.on('render-processgone',()=>overlayWindow?.webContents.reload());
@@ -100,7 +165,7 @@ function setupVoice() {
       const id=msg.payload?.eventId; if(voiceDownId===id)return; voiceDownId=id;
       voicePending=true; emitState({voiceStatus:'starting',voiceUnavailable:false});
       helpers.voice?.start();
-      helpers.voice?.request('record.start',{maxRecordSec:config.voice.maxRecordSec}).catch(e=>{voicePending=false;emitState({voiceStatus:'idle',bubble:'录音启动失败：'+e.message,bubbleKind:'error'});});
+      helpers.voice?.request('record.start',{maxRecordSec:config.voice.maxRecordSec},15000).catch(e=>{voicePending=false;voiceActive=false;emitState({voiceStatus:'idle',bubble:'录音启动失败：'+e.message,bubbleKind:'error'});});
     } else if(msg.type==='ptt.up'){
       const wasPending=voicePending; voicePending=false;
       helpers.voice?.request('record.stop').catch(()=>{});
@@ -113,6 +178,9 @@ function setupVoice() {
     if(msg.type==='voice.recording'){voiceActive=true;voicePending=false;emitState({voiceStatus:'recording'});}
     if(msg.type==='voice.transcript'){const text=msg.payload?.text||'';if(text)ask.submit({mode:'voice',text}).catch(()=>{});else emitState({voiceStatus:'idle',bubble:'没有识别到语音内容',bubbleKind:'info'});}
     if(msg.type==='voice.error'){voiceActive=false;voicePending=false;emitState({voiceStatus:'idle',bubble:msg.payload?.message||'语音错误',bubbleKind:'error'});}
+    // 按下后很快松手、或录音线程还没起来就松手，都会走这条取消分支。
+    // 主进程必须接住它，否则界面会永远停在「识别中」。
+    if(msg.type==='voice.cancelled'){voiceActive=false;voicePending=false;emitState({voiceStatus:'idle'});}
     if(msg.type==='tts.queued')emitState({voiceStatus:'speaking'});
     if(msg.type==='audio.finished'&&msg.payload?.kind==='tts')emitState({voiceStatus:'idle'});
   });
@@ -121,12 +189,21 @@ function setupVoice() {
   syncVoiceRuntime();
 }
 let voiceRuntimeTask=Promise.resolve();
+let voiceWarmed=false;
 function syncVoiceRuntime() {
   if (!helpers?.available) return;
   voiceRuntimeTask = voiceRuntimeTask.then(async () => {
-    if (config.voice.enabled) helpers.system.start();
+    if (config.voice.enabled) {
+      helpers.system.start();
+      // 预热语音进程：Python 冷启动加 portaudio 导入要 1~2 秒，
+      // 不预热的话第一次按 CapsLock 既没有提示音，请求也会在进程起来前丢掉。
+      helpers.voice.start();
+      if (!voiceWarmed) {
+        helpers.voice.request('warmup', {}, 20000).then(() => { voiceWarmed = true; }).catch(() => {});
+      }
+    }
     else {
-      voiceDownId=null; voicePending=false; voiceActive=false;
+      voiceDownId=null; voicePending=false; voiceActive=false; voiceWarmed=false;
       await Promise.allSettled([helpers.system.stop(), helpers.voice.stop()]);
       for (const h of [helpers.system, helpers.voice]) { h.stopped=false; h.health='stopped'; }
       emitState({ voiceStatus:'idle', voiceUnavailable:false });
@@ -157,22 +234,38 @@ else {
     ask=new AskService({llm,capture,getConfig:()=>config,getText:async()=>clipboard.readText(),logger});
     ask.on('state',patch=>{emitState(patch);if(patch.bubbleKind==='answer'&&config.voice.enabled&&helpers?.available){helpers.voice.start();helpers.voice.request('tts.speak',{text:patch.bubble,rate:config.voice.rate,backend:config.voice.backend,voice:config.voice.voice}).catch(()=>{});}});
     helpers=createHelpers({root:assetRoot,logger,onEvent:()=>{},onUnstable:()=>{emitState({helperError:true,voiceStatus:'idle'});state.patch({autoPausedUntil:Date.now()+900000});sendStatus('系统辅助进程反复异常，已临时暂停自动发言',true);}});
+    // 轻量前台查询优先走 Python（ctypes，约 200ms），没有 Python 才退回 PowerShell。
+    capture.python = helpers.python;
     auto=new AutoSpeaker({getConfig:()=>config,getState:()=>state,capture,ask,apiReady:()=>!!apiKey,logger});
     configureWindows();makeTray();registerHotkeys();setupVoice();auto.start();emitState();
     for(const w of loaded.warnings)sendStatus(w,true);
     if(!encrypted)sendStatus('系统密钥加密不可用；保存 Key 将被拒绝',true);
     if(!helpers.available)sendStatus('未检测到 Python 语音环境，文字和看图功能可正常使用');
+    else if(!asrModelReady())sendStatus('Python 已就绪，但 ASR 模型未安装；请运行 tools\\fetch-model.ps1，文字和看图不受影响',true);
     logger.info('app','started',{version:app.getVersion(),python:helpers.available});
     registerIpc({ipcMain,settingsWindow,overlayWindow,settingsFile:path.join(root,'ui','settings.html'),overlayFile:path.join(root,'ui','overlay','overlay.html'),logger,handlers:{
-      'config:get':()=>publicConfig(),'config:set':p=>saveConfig(p),'config:test-api':()=>llm.test(),'state:get':()=>({...state.state,...publicConfig(),autoPaused:state.state.autoPausedUntil>Date.now(),lastSkipReason:auto.lastReason,sessionAutoRequests:state.state.sessionAutoRequests,pythonAvailable:helpers.available,helpers:{system:helpers.system?.health||'disabled',voice:helpers.voice?.health||'stopped'}}),
-      'ask:submit':p=>ask.submit({mode:p.mode,text:p.text}),'ask:cancel':()=>ask.cancel(),
+      'config:get':()=>publicConfig(),'config:set':p=>saveConfig(p),'config:test-api':()=>llm.test(),'state:get':()=>({...state.state,...publicConfig(),...bubbleState.snapshot(),lastAnswer,autoPaused:state.state.autoPausedUntil>Date.now(),lastSkipReason:auto.lastReason,sessionAutoRequests:state.state.sessionAutoRequests,pythonAvailable:helpers.available,asrModelReady:asrModelReady(),helpers:{system:helpers.system?.health||'disabled',voice:helpers.voice?.health||'stopped'}}),
+      'ask:submit':async p=>{
+        if(p.mode==='type'&&p.withImage!==false){
+          // 打字提问的画面是抢焦点之前抓的：小窗一旦聚焦，前台就只剩它自己。
+          const image=await takeTypeShot();
+          return ask.submit({mode:'type',text:p.text,image});
+        }
+        return ask.submit({mode:p.mode,text:p.text});
+      },'ask:cancel':()=>ask.cancel(),
       'overlay:get-bounds':()=>overlayWindow.getBounds(),
       'overlay:set-position':p=>{const x=Math.round(p.x),y=Math.round(p.y);overlayWindow.setBounds({x,y,width:config.overlay.width,height:config.overlay.height});state.patch({overlay:{x,y}});},
-      'overlay:set-visible':p=>{p?.visible===false?overlayWindow.hide():overlayWindow.show();state.patch({overlay:{visible:p?.visible!==false}});},'type-ask:begin':()=>{overlayWindow.setFocusable(true);overlayWindow.focus();},'type-ask:end':()=>{overlayWindow.blur();overlayWindow.setFocusable(false);},
-      'tts:preview':async()=>{if(!helpers.available)throw new Error('未安装 Python 语音环境');helpers.voice.start();return helpers.voice.request('tts.preview',{rate:config.voice.rate,backend:config.voice.backend,voice:config.voice.voice});},
+      'overlay:set-visible':p=>{p?.visible===false?overlayWindow.hide():overlayWindow.show();state.patch({overlay:{visible:p?.visible!==false}});},
+      'overlay:set-hit-rects':p=>{if(!p||typeof p!=='object')throw new Error('命中区域无效');overlayHitRects={pet:p.pet||null,askbar:p.askbar||null};syncOverlayMouse();},
+      'overlay:set-dragging':p=>{if(typeof p?.active!=='boolean')throw new Error('拖动状态无效');overlayDragging=p.active;syncOverlayMouse();},
+      'type-ask:begin':openTypeAsk,'type-ask:end':()=>{overlayInputOpen=false;overlayDragging=false;overlayWindow.blur();overlayWindow.setFocusable(false);setOverlayMousePassthrough(true);},
+      'tts:preview':async()=>{if(!helpers.available)throw new Error('未安装 Python 语音环境，请先运行 tools\\setup.ps1；不影响文字和看图');helpers.voice.start();return helpers.voice.request('tts.preview',{text:'语音试听，你好。',rate:config.voice.rate,backend:config.voice.backend,voice:config.voice.voice});},
+      'mic:test':async p=>{if(!helpers.available)throw new Error('未安装 Python 语音环境，无法自检麦克风');helpers.voice.start();return helpers.voice.request('mic.test',{seconds:Math.min(5,Math.max(1,Number(p?.seconds)||2))},30000);},
+      'mic:devices':async()=>{if(!helpers.available)throw new Error('未安装 Python 语音环境，无法枚举麦克风');helpers.voice.start();return helpers.voice.request('mic.devices',{},60000);},
       'auto:set-paused':p=>{state.patch({autoPausedUntil:p.minutes?Date.now()+p.minutes*60000:0});emitState();},'logs:get':p=>fs.existsSync(paths.log)?fs.readFileSync(paths.log,'utf8').trim().split('\n').slice(-(p?.tail||200)).map(line=>{try{const o=JSON.parse(line);return `${o.ts} [${o.level}] ${o.module}/${o.event} ${JSON.stringify(o)}`;}catch{return line;}}):[],'app:quit':()=>quit(),
     }});
     screen.on('display-metrics-changed',()=>{clampOverlay();emitState();});
+    setInterval(syncOverlayMouse,100);
   });
   app.on('window-all-closed',e=>e.preventDefault());
   app.on('before-quit',e=>{if(!shuttingDown){e.preventDefault();quit();}});
