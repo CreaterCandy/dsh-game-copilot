@@ -1,0 +1,15 @@
+const targets = await (await fetch('http://127.0.0.1:9223/json/list')).json();
+const page = targets.find(t => t.url.endsWith('/ui/overlay/overlay.html'));
+if (!page) throw new Error('overlay page not found');
+const ws = new WebSocket(page.webSocketDebuggerUrl);
+await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+let seq = 0; const pending = new Map();
+ws.onmessage = e => { const m = JSON.parse(e.data); if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } };
+const evaluate = expression => new Promise(resolve => { const id = ++seq; pending.set(id, resolve); ws.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } })); });
+const r = await evaluate(`(async()=>{const initial=await copilot.getBounds();for(let i=0;i<20;i++){await copilot.move(initial.x+i,initial.y+i)}const before=await copilot.getBounds();for(let i=0;i<200;i++){await copilot.move(before.x+2+i*2,before.y+1+i)}const after=await copilot.getBounds();return {before,after,dx:after.x-before.x,dy:after.y-before.y}})()`);
+if (r.result?.exceptionDetails) throw new Error(JSON.stringify(r.result.exceptionDetails));
+const { before, after, dx, dy } = r.result.result.value;
+if (Math.abs(after.width - before.width) > 1 || Math.abs(after.height - before.height) > 1) throw new Error(`window size grew: ${JSON.stringify({before,after})}`);
+if (Math.abs(dx - 400) > 2 || Math.abs(dy - 200) > 2) throw new Error(`wrong displacement: ${JSON.stringify({before,after,dx,dy})}`);
+console.log('DRAG_STABLE', JSON.stringify({ before, after, dx, dy }));
+ws.close();

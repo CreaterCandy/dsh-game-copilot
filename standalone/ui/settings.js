@@ -4,7 +4,7 @@ const fields = { baseURL:'api.baseURL', model:'api.model', vision:'api.vision', 
 const get = p => p.split('.').reduce((o,k)=>o[k],cfg);
 const set = (p,v) => { const keys=p.split('.'); let o=cfg; for(const k of keys.slice(0,-1)) o=o[k]; o[keys.at(-1)]=v; };
 function fill(c) {
-  cfg = structuredClone(c); delete cfg.api.keyEncrypted;
+  cfg = structuredClone(c); delete cfg.api.keyEncrypted; delete cfg.apiKeySet;
   for (const [id,p] of Object.entries(fields)) { const el=$(id), v=get(p); if(el.type==='checkbox') el.checked=v; else el.value=v; }
   $('autoGames').value = c.auto.games.join(', ');
   $('apiKey').value = '';

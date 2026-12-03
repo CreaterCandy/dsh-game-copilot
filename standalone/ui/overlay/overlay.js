@@ -10,6 +10,18 @@ function render(s) {
 copilot.onState(render); copilot.getState().then(render);
 copilot.onCommand(cmd => { if (cmd.type === 'show-type') { $('askbar').className = 'show'; setTimeout(() => $('text').focus(), 30); } });
 $('askbar').addEventListener('submit', async e => { e.preventDefault(); const text = $('text').value.trim(); if (!text) return; $('text').value = ''; $('askbar').className = ''; copilot.endType(); try { await copilot.submit(text); } catch {} });
-$('pet').addEventListener('pointerdown', e => { dragging = { id: e.pointerId, x: e.screenX, y: e.screenY }; $('pet').setPointerCapture(e.pointerId); });
-$('pet').addEventListener('pointermove', e => { if (!dragging || dragging.id !== e.pointerId) return; const dx = e.screenX - dragging.x, dy = e.screenY - dragging.y; if (dx || dy) { dragging.x = e.screenX; dragging.y = e.screenY; copilot.move(dragging.x - 52, dragging.y - 104); } });
+$('pet').addEventListener('pointerdown', async e => {
+  const pressId = e.pointerId;
+  $('pet').setPointerCapture(pressId);
+  const bounds = await copilot.getBounds();
+  if (!$('pet').hasPointerCapture(pressId)) return;
+  dragging = { id: pressId, cursorX: e.screenX, cursorY: e.screenY, windowX: bounds.x, windowY: bounds.y };
+});
+$('pet').addEventListener('pointermove', e => {
+  if (!dragging || dragging.id !== e.pointerId) return;
+  const x = dragging.windowX + (e.screenX - dragging.cursorX);
+  const y = dragging.windowY + (e.screenY - dragging.cursorY);
+  copilot.move(x, y);
+});
 $('pet').addEventListener('pointerup', e => { if (dragging?.id === e.pointerId) dragging = null; });
+$('pet').addEventListener('pointercancel', e => { if (dragging?.id === e.pointerId) dragging = null; });

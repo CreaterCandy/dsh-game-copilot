@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('copilot', {
   getState: () => ipcRenderer.invoke('state:get'),
+  getBounds: () => ipcRenderer.invoke('overlay:get-bounds'),
   submit: (text, withImage = true) => ipcRenderer.invoke('ask:submit', { mode: 'type', text, withImage }),
   beginType: () => ipcRenderer.invoke('type-ask:begin'),
   endType: () => ipcRenderer.invoke('type-ask:end'),
