@@ -1,0 +1,27 @@
+import fs from 'node:fs';
+const targets = await (await fetch('http://127.0.0.1:9223/json/list')).json();
+const page = targets.find(t => t.url.endsWith('/ui/settings.html'));
+if (!page) throw new Error('settings page not found');
+const ws = new WebSocket(page.webSocketDebuggerUrl);
+await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+let seq = 0; const pending = new Map();
+ws.onmessage = e => { const m = JSON.parse(e.data); if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } };
+const call = (method, params = {}) => new Promise(resolve => { const id = ++seq; pending.set(id, resolve); ws.send(JSON.stringify({ id, method, params })); });
+const evaluate = async expression => {
+  const r = await call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+  if (r.result?.exceptionDetails) throw new Error(JSON.stringify(r.result.exceptionDetails));
+  return r.result?.result?.value;
+};
+const initial = await evaluate(`(async()=>({title:document.title,config:await copilot.getConfig(),state:await copilot.getState(),fields:document.querySelectorAll('input,select,textarea').length}))()`);
+console.log('INITIAL', JSON.stringify({ title: initial.title, model: initial.config.api.model, fields: initial.fields, python: initial.state.pythonAvailable }));
+await evaluate(`document.getElementById('model').value='smoke-model'; document.getElementById('save').click(); true`);
+await new Promise(r => setTimeout(r, 300));
+const saved = await evaluate(`(async()=>({config:await copilot.getConfig(),status:document.getElementById('status').textContent}))()`);
+if (saved.config.api.model !== 'smoke-model') throw new Error('settings save failed');
+console.log('SAVE_OK', saved.status);
+await evaluate(`document.getElementById('model').value=${JSON.stringify(initial.config.api.model)}; document.getElementById('save').click(); true`);
+await new Promise(r => setTimeout(r, 300));
+const shot = await call('Page.captureScreenshot', { format: 'png' });
+fs.writeFileSync('D:/AI-Copilot/_standalone_smoke/settings.png', Buffer.from(shot.result.data, 'base64'));
+console.log('SCREENSHOT_OK');
+ws.close();

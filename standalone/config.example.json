@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "api": {
+    "baseURL": "https://api.openai.com/v1",
+    "model": "gpt-4o-mini",
+    "vision": true,
+    "maxTokens": 512,
+    "timeoutSec": 60,
+    "imageFormat": "image_url",
+    "keyEncrypted": ""
+  },
+  "persona": "你是《幸福工厂》的游戏助手。回答简短、直接、用中文。",
+  "hotkeys": {
+    "clipboardAsk": "alt+v",
+    "typeAsk": "alt+x",
+    "toggleOverlay": "ctrl+alt+h"
+  },
+  "voice": {
+    "enabled": true,
+    "backend": "auto",
+    "voice": "",
+    "rate": 1.0,
+    "asrModel": "small",
+    "maxRecordSec": 60
+  },
+  "auto": {
+    "enabled": true,
+    "consent": false,
+    "intervalSec": 60,
+    "idleSec": 5,
+    "anyWindow": false,
+    "games": [],
+    "maxPerHour": 60
+  },
+  "overlay": {"width": 340, "height": 360},
+  "memory": {"limit": 3}
+}

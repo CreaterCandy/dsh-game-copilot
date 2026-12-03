@@ -1,0 +1,25 @@
+appId: com.creatercandy.gamepetcopilot
+productName: Game Pet Copilot
+directories:
+  output: dist
+files:
+  - src/**/*
+  - ui/**/*
+  - scripts/**/*
+  - config.example.json
+  - package.json
+extraResources:
+  - from: runtime
+    to: runtime
+    filter: ['**/*']
+  - from: scripts
+    to: scripts
+    filter: ['**/*.ps1']
+win:
+  target:
+    - portable
+    - zip
+portable:
+  artifactName: GamePetCopilot-${version}-portable.${ext}
+zip:
+  artifactName: GamePetCopilot-${version}.${ext}

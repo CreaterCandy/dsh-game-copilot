@@ -1,0 +1,60 @@
+import { EventEmitter } from 'node:events';
+
+export class AutoSpeaker extends EventEmitter {
+  constructor({ getConfig, getState, capture, ask, apiReady, logger }) {
+    super(); this.getConfig = getConfig; this.getState = getState; this.capture = capture; this.ask = ask; this.apiReady = apiReady; this.log = logger;
+    this.timer = null; this.running = false; this.lastHash = ''; this.failures = 0; this.circuitUntil = 0; this.notified = false; this.lastReason = '尚未开始';
+  }
+  start() { this.stop(); this.timer = setInterval(() => this.tick().catch(e => this.log?.warn('auto', 'tick_error', { error: e.message })), 2000); this.tick(); }
+  stop() { clearInterval(this.timer); this.timer = null; }
+  skip(reason) { this.lastReason = reason; this.getState().patch({ lastSkipReason: reason }); return { skipped: reason }; }
+  canRun(meta) {
+    const c = this.getConfig(), s = this.getState();
+    if (!c.auto.enabled) return '自动发言已关闭';
+    if (s.autoPausedUntil > Date.now()) return '自动发言已临时暂停';
+    if (!c.auto.consent) return '尚未同意自动发言隐私说明';
+    if (!this.apiReady()) return 'API 尚未配置';
+    if (!c.api.vision) return '模型看图开关已关闭';
+    if (!c.auto.anyWindow && !c.auto.games.length) return '允许窗口列表为空';
+    if (meta.isOwnProcess) return '当前是助理自身窗口';
+    if (meta.minimized) return '前台窗口已最小化';
+    const processName = String(meta.processName || '').toLowerCase();
+    if (!c.auto.anyWindow && !c.auto.games.some(g => g.toLowerCase() === processName || g.toLowerCase() === `${processName}.exe`)) return '当前窗口不在允许列表';
+    if ((meta.idleMs || 0) < c.auto.idleSec * 1000) return '系统空闲时间不足';
+    if (meta.inputLikely) return '前台焦点可能是输入框';
+    if (meta.inputDetectionAvailable === false) return '打字检测不可用，为保护隐私暂停自动发言';
+    if (Date.now() < this.circuitUntil) return '失败熔断中';
+    if (s.clockRollback) return '系统时钟回拨，自动发言暂停';
+    if (this.running || this.ask.current) return '已有问答或语音任务进行中';
+    return null;
+  }
+  async tick() {
+    if (this.running) return;
+    this.running = true;
+    try {
+      const meta = await this.capture.meta();
+      const reason = this.canRun(meta);
+      if (reason) return this.skip(reason);
+      const c = this.getConfig();
+      const elapsed = Date.now() - (this.lastRunAt || 0);
+      if (elapsed < c.auto.intervalSec * 1000) return this.skip(`等待下次发言（${Math.ceil((c.auto.intervalSec * 1000 - elapsed) / 1000)} 秒）`);
+      const state = this.getState();
+      const shot = await this.capture.allowedCapture({ hwnd: meta.hwnd, rect: meta.rect });
+      if (shot.hash === this.lastHash) return this.skip('画面没有变化');
+      const quota = state.reserveAutoQuota(c.auto.maxPerHour);
+      if (!quota.ok) return this.skip(quota.reason);
+      this.lastRunAt = Date.now();
+      await this.ask.submit({ mode: 'auto', image: shot });
+      this.lastHash = shot.hash; this.failures = 0; this.notified = false; this.lastReason = '自动发言运行中';
+      state.patch({ lastForegroundProcess: meta.processName, lastSkipReason: this.lastReason });
+    } catch (e) {
+      this.failures++;
+      this.lastReason = `自动发言失败：${e.message}`;
+      this.getState().patch({ lastSkipReason: this.lastReason });
+      if (this.failures >= 3) {
+        this.circuitUntil = Date.now() + 15 * 60000;
+        if (!this.notified) { this.notified = true; this.emit('notice', '自动发言连续失败，已暂停 15 分钟'); }
+      }
+    } finally { this.running = false; }
+  }
+}

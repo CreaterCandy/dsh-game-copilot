@@ -1,0 +1,179 @@
+import { app, BrowserWindow, Tray, Menu, nativeImage, clipboard, globalShortcut, screen, desktopCapturer, ipcMain, safeStorage } from 'electron';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import fs from 'node:fs';
+import { paths } from './paths.mjs';
+import { ConfigStore } from './config-store.mjs';
+import { StateStore } from './state.mjs';
+import { SecretStore } from './secrets.mjs';
+import { Logger } from './log.mjs';
+import { LlmClient } from './llm.mjs';
+import { CaptureService } from './capture.mjs';
+import { AskService } from './ask.mjs';
+import { AutoSpeaker } from './auto.mjs';
+import { createHelpers } from './helpers.mjs';
+import { registerIpc } from './ipc.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, '..');
+const assetRoot = app.isPackaged ? process.resourcesPath : root;
+const logger = new Logger(paths.log);
+for (const dir of [paths.data, paths.local, paths.tmp, paths.models]) fs.mkdirSync(dir, { recursive: true });
+let config, state, secrets, llm, capture, ask, auto, helpers, tray, settingsWindow, overlayWindow;
+let apiKey = '', shuttingDown = false;
+
+function publicConfig() { const c=structuredClone(config); delete c.api.keyEncrypted; c.apiKeySet=!!apiKey; return c; }
+function emitState(patch = {}) {
+  const s = { ...state.state, ...patch, configReady: true, pythonAvailable: !!helpers?.available, helpers: { system: helpers?.system?.health || 'disabled', voice: helpers?.voice?.health || 'stopped' } };
+  for (const win of [settingsWindow, overlayWindow]) win?.webContents.send('state:changed', s);
+}
+function sendStatus(message, error=false) { settingsWindow?.webContents.send('settings:status', { message, error }); }
+function registerHotkeys() {
+  globalShortcut.unregisterAll();
+  for (const [name, key] of Object.entries(config.hotkeys)) {
+    if (!key) continue;
+    try {
+      const ok = globalShortcut.register(key, async () => {
+        if (name === 'clipboardAsk') { try { await ask.submit({ mode:'clipboard' }); } catch {} }
+        if (name === 'typeAsk') { overlayWindow?.webContents.send('overlay:command', { type:'show-type' }); if (!overlayWindow?.isVisible()) overlayWindow?.show(); }
+        if (name === 'toggleOverlay') toggleOverlay();
+      });
+      if (!ok) { logger.error('hotkeys','register_failed',{name,key}); sendStatus(`热键 ${key} 注册失败，可能被其他软件占用`,true); }
+    } catch (e) { logger.error('hotkeys','register_error',{name,key,error:e.message}); sendStatus(`热键 ${key} 无效：${e.message}`,true); }
+  }
+}
+function toggleOverlay() {
+  if (!overlayWindow) return;
+  if (overlayWindow.isVisible()) overlayWindow.hide(); else { clampOverlay(); overlayWindow.show(); }
+  state.patch({ overlay: { visible: overlayWindow.isVisible() } }); emitState();
+}
+function clampOverlay() {
+  if (!overlayWindow) return;
+  const b=overlayWindow.getBounds(), displays=screen.getAllDisplays();
+  const visible=displays.some(d=>b.x<d.bounds.x+d.bounds.width&&b.x+b.width>d.bounds.x&&b.y<d.bounds.y+d.bounds.height&&b.y+b.height>d.bounds.y);
+  if(!visible) overlayWindow.setBounds({x:80,y:80,width:b.width,height:b.height});
+}
+function saveConfig(patch={}) {
+  const next=structuredClone(config);
+  for(const [k,v] of Object.entries(patch)) {
+    if(k==='apiKey') { if(v) apiKey=secrets.encrypt(v); else apiKey=''; next.api.keyEncrypted=apiKey; }
+    else if(v&&typeof v==='object'&&!Array.isArray(v)) Object.assign(next[k],v);
+    else next[k]=v;
+  }
+  config=new ConfigStore(paths.config).save(next);
+  if(!apiKey&&config.api.keyEncrypted) { try { apiKey=secrets.decrypt(config.api.keyEncrypted); } catch(e) { logger.error('secrets','decrypt_failed',{error:e.message}); } }
+  registerHotkeys(); syncVoiceRuntime(); emitState(); return publicConfig();
+}
+function configureWindows() {
+  const common={ contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true };
+  settingsWindow=new BrowserWindow({width:820,height:900,minWidth:640,minHeight:600,show:false,title:'Game Pet Copilot 设置',backgroundColor:'#f3f6fa',webPreferences:{...common,preload:path.join(root,'ui','settings-preload.cjs')}});
+  settingsWindow.setMenuBarVisibility(false);
+  settingsWindow.once('ready-to-show',()=>settingsWindow.show());
+  settingsWindow.loadFile(path.join(root,'ui','settings.html'));
+  settingsWindow.on('closed',()=>{settingsWindow=null;});
+  settingsWindow.webContents.on('render-processgone',()=>settingsWindow?.webContents.reload());
+  const saved=state.state.overlay;
+  overlayWindow=new BrowserWindow({width:config.overlay.width,height:config.overlay.height,x:Number.isFinite(saved.x)?saved.x:undefined,y:Number.isFinite(saved.y)?saved.y:undefined,transparent:true,frame:false,resizable:false,alwaysOnTop:true,skipTaskbar:true,show:saved.visible!==false,webPreferences:{...common,preload:path.join(root,'ui','overlay','preload.cjs')}});
+  overlayWindow.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true});
+  overlayWindow.setFocusable(false);
+  overlayWindow.loadFile(path.join(root,'ui','overlay','overlay.html'));
+  overlayWindow.on('closed',()=>{overlayWindow=null;});
+  overlayWindow.webContents.on('render-processgone',()=>overlayWindow?.webContents.reload());
+}
+function makeTray() {
+  const icon=nativeImage.createFromDataURL('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=');
+  tray=new Tray(icon); tray.setToolTip('Game Pet Copilot');
+  tray.on('click',()=>settingsWindow?.show());
+  const menu=()=>[
+    {label:'打开设置',click:()=>settingsWindow?.show()},
+    {label:overlayWindow?.isVisible()?'隐藏小窗':'显示小窗',click:toggleOverlay},
+    {label:state.state.autoPausedUntil>Date.now()?'恢复自动发言':'暂停自动发言 15 分钟',click:()=>{state.patch({autoPausedUntil:state.state.autoPausedUntil>Date.now()?0:Date.now()+900000});emitState();}},
+    {type:'separator'},{label:'退出',click:quit},
+  ];
+  tray.setContextMenu(Menu.buildFromTemplate(menu())); tray.on('right-click',()=>tray.popUpContextMenu(Menu.buildFromTemplate(menu())));
+  setInterval(()=>tray?.setContextMenu(Menu.buildFromTemplate(menu())),10000);
+}
+function setupVoice() {
+  if(!helpers?.available){emitState({voiceUnavailable:true});return;}
+  helpers.system.on('message',msg=>{
+    if(msg.type==='ptt.down'&&!msg.payload?.suppressed){
+      const id=msg.payload?.eventId; if(voiceDownId===id)return; voiceDownId=id;
+      voicePending=true; emitState({voiceStatus:'starting',voiceUnavailable:false});
+      helpers.voice?.start();
+      helpers.voice?.request('record.start',{maxRecordSec:config.voice.maxRecordSec}).catch(e=>{voicePending=false;emitState({voiceStatus:'idle',bubble:'录音启动失败：'+e.message,bubbleKind:'error'});});
+    } else if(msg.type==='ptt.up'){
+      const wasPending=voicePending; voicePending=false;
+      helpers.voice?.request('record.stop').catch(()=>{});
+      if(!voiceActive&&!wasPending){emitState({voiceStatus:'idle'});return;}
+      voiceActive=false; emitState({voiceStatus:'transcribing'});
+    }
+  });
+  helpers.system.on('message',msg=>{if(msg.type==='ptt.unavailable'){emitState({voiceUnavailable:true,bubble:'Caps Lock 按住说话不可用：'+(msg.payload?.message||'钩子安装失败'),bubbleKind:'error'});}});
+  helpers.voice.on('message',msg=>{
+    if(msg.type==='voice.recording'){voiceActive=true;voicePending=false;emitState({voiceStatus:'recording'});}
+    if(msg.type==='voice.transcript'){const text=msg.payload?.text||'';if(text)ask.submit({mode:'voice',text}).catch(()=>{});else emitState({voiceStatus:'idle',bubble:'没有识别到语音内容',bubbleKind:'info'});}
+    if(msg.type==='voice.error'){voiceActive=false;voicePending=false;emitState({voiceStatus:'idle',bubble:msg.payload?.message||'语音错误',bubbleKind:'error'});}
+    if(msg.type==='tts.queued')emitState({voiceStatus:'speaking'});
+    if(msg.type==='audio.finished'&&msg.payload?.kind==='tts')emitState({voiceStatus:'idle'});
+  });
+  const unstable=()=>{emitState({helperError:true,voiceStatus:'idle',bubble:'语音辅助进程异常，文字问答仍可使用',bubbleKind:'error'});state.patch({autoPausedUntil:Date.now()+900000});};
+  for(const h of [helpers.system,helpers.voice]) h.on('health',()=>emitState());
+  syncVoiceRuntime();
+}
+let voiceRuntimeTask=Promise.resolve();
+function syncVoiceRuntime() {
+  if (!helpers?.available) return;
+  voiceRuntimeTask = voiceRuntimeTask.then(async () => {
+    if (config.voice.enabled) helpers.system.start();
+    else {
+      voiceDownId=null; voicePending=false; voiceActive=false;
+      await Promise.allSettled([helpers.system.stop(), helpers.voice.stop()]);
+      for (const h of [helpers.system, helpers.voice]) { h.stopped=false; h.health='stopped'; }
+      emitState({ voiceStatus:'idle', voiceUnavailable:false });
+    }
+  });
+}
+let voiceDownId=null,voicePending=false,voiceActive=false;
+async function quit() {
+  if(shuttingDown)return; shuttingDown=true; auto?.stop(); ask?.cancel('软件正在退出');
+  if(helpers?.voice)try{await helpers.voice.request('shutdown').catch(()=>{});}catch{}
+  await Promise.allSettled([helpers?.system?.stop(),helpers?.voice?.stop()]);
+  for (const h of [helpers?.system, helpers?.voice]) if (h?.stopped) { h.stopped=false; h.health='stopped'; }
+  try{state.flush();}catch{}
+  globalShortcut.unregisterAll(); app.quit();
+}
+
+const gotLock=app.requestSingleInstanceLock();
+if(!gotLock) app.quit();
+else {
+  app.on('second-instance',()=>{settingsWindow?.show();settingsWindow?.focus();});
+  app.whenReady().then(()=>{
+    const loaded=new ConfigStore(paths.config,{onWarning:w=>logger.warn('config','load_warning',{message:w})}).load();
+    config=loaded.config; state=new StateStore(paths.state);state.load();
+    secrets=new SecretStore();const encrypted=secrets.init(safeStorage);
+    if(config.api.keyEncrypted){try{apiKey=secrets.decrypt(config.api.keyEncrypted);}catch(e){logger.error('secrets','decrypt_failed',{error:e.message});}}
+    llm=new LlmClient({getConfig:()=>config,getApiKey:()=>apiKey,logger});
+    capture=new CaptureService({root:assetRoot,logger,electron:{desktopCapturer,screen,nativeImage,BrowserWindow}});
+    ask=new AskService({llm,capture,getConfig:()=>config,getText:async()=>clipboard.readText(),logger});
+    ask.on('state',patch=>{emitState(patch);if(patch.bubbleKind==='answer'&&config.voice.enabled&&helpers?.available){helpers.voice.start();helpers.voice.request('tts.speak',{text:patch.bubble,rate:config.voice.rate,backend:config.voice.backend,voice:config.voice.voice}).catch(()=>{});}});
+    helpers=createHelpers({root:assetRoot,logger,onEvent:()=>{},onUnstable:()=>{emitState({helperError:true,voiceStatus:'idle'});state.patch({autoPausedUntil:Date.now()+900000});sendStatus('系统辅助进程反复异常，已临时暂停自动发言',true);}});
+    auto=new AutoSpeaker({getConfig:()=>config,getState:()=>state,capture,ask,apiReady:()=>!!apiKey,logger});
+    configureWindows();makeTray();registerHotkeys();setupVoice();auto.start();emitState();
+    for(const w of loaded.warnings)sendStatus(w,true);
+    if(!encrypted)sendStatus('系统密钥加密不可用；保存 Key 将被拒绝',true);
+    if(!helpers.available)sendStatus('未检测到 Python 语音环境，文字和看图功能可正常使用');
+    logger.info('app','started',{version:app.getVersion(),python:helpers.available});
+    registerIpc({ipcMain,settingsWindow,overlayWindow,settingsFile:path.join(root,'ui','settings.html'),overlayFile:path.join(root,'ui','overlay','overlay.html'),logger,handlers:{
+      'config:get':()=>publicConfig(),'config:set':p=>saveConfig(p),'config:test-api':()=>llm.test(),'state:get':()=>({...state.state,...publicConfig(),autoPaused:state.state.autoPausedUntil>Date.now(),lastSkipReason:auto.lastReason,sessionAutoRequests:state.state.sessionAutoRequests,pythonAvailable:helpers.available,helpers:{system:helpers.system?.health||'disabled',voice:helpers.voice?.health||'stopped'}}),
+      'ask:submit':p=>ask.submit({mode:p.mode,text:p.text}),'ask:cancel':()=>ask.cancel(),'overlay:set-position':p=>{const b=overlayWindow.getBounds();overlayWindow.setBounds({x:Math.round(p.x),y:Math.round(p.y),width:b.width,height:b.height});state.patch({overlay:{x:Math.round(p.x),y:Math.round(p.y)}});},
+      'overlay:set-visible':p=>{p?.visible===false?overlayWindow.hide():overlayWindow.show();state.patch({overlay:{visible:p?.visible!==false}});},'type-ask:begin':()=>{overlayWindow.setFocusable(true);overlayWindow.focus();},'type-ask:end':()=>{overlayWindow.blur();overlayWindow.setFocusable(false);},
+      'tts:preview':async()=>{if(!helpers.available)throw new Error('未安装 Python 语音环境');helpers.voice.start();return helpers.voice.request('tts.preview',{rate:config.voice.rate,backend:config.voice.backend,voice:config.voice.voice});},
+      'auto:set-paused':p=>{state.patch({autoPausedUntil:p.minutes?Date.now()+p.minutes*60000:0});emitState();},'logs:get':p=>fs.existsSync(paths.log)?fs.readFileSync(paths.log,'utf8').trim().split('\n').slice(-(p?.tail||200)).map(line=>{try{const o=JSON.parse(line);return `${o.ts} [${o.level}] ${o.module}/${o.event} ${JSON.stringify(o)}`;}catch{return line;}}):[],'app:quit':()=>quit(),
+    }});
+    screen.on('display-metrics-changed',()=>{clampOverlay();emitState();});
+  });
+  app.on('window-all-closed',e=>e.preventDefault());
+  app.on('before-quit',e=>{if(!shuttingDown){e.preventDefault();quit();}});
+  process.on('uncaughtException',e=>logger.error('app','uncaught',{error:e.stack||e.message}));
+  process.on('unhandledRejection',e=>logger.error('app','unhandled',{error:e?.stack||String(e)}));
+}

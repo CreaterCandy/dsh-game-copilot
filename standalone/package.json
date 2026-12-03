@@ -1,0 +1,27 @@
+{
+  "name": "game-pet-copilot",
+  "productName": "Game Pet Copilot",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Standalone Windows game companion",
+  "main": "src/main.mjs",
+  "type": "module",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.mjs",
+    "pack": "electron-builder --win portable zip"
+  },
+  "devDependencies": {
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.creatercandy.gamepetcopilot",
+    "productName": "Game Pet Copilot",
+    "files": ["src/**/*", "ui/**/*", "config.example.json", "package.json"],
+    "extraResources": [{"from": "runtime", "to": "runtime", "filter": ["**/*"]}, {"from": "scripts", "to": "scripts", "filter": ["**/*.ps1"]}],
+    "win": {"target": ["portable", "zip"]},
+    "portable": {"artifactName": "GamePetCopilot-${version}-portable.${ext}"},
+    "zip": {"artifactName": "GamePetCopilot-${version}.${ext}"}
+  }
+}

@@ -1,0 +1,13 @@
+const { contextBridge, ipcRenderer } = require('electron');
+contextBridge.exposeInMainWorld('copilot', {
+  getConfig: () => ipcRenderer.invoke('config:get'),
+  setConfig: patch => ipcRenderer.invoke('config:set', patch),
+  testApi: () => ipcRenderer.invoke('config:test-api'),
+  getState: () => ipcRenderer.invoke('state:get'),
+  setAutoPaused: minutes => ipcRenderer.invoke('auto:set-paused', { minutes }),
+  previewTts: () => ipcRenderer.invoke('tts:preview'),
+  getLogs: tail => ipcRenderer.invoke('logs:get', { tail }),
+  quit: () => ipcRenderer.invoke('app:quit'),
+  onState: cb => { const fn = (_e, s) => cb(s); ipcRenderer.on('state:changed', fn); return () => ipcRenderer.removeListener('state:changed', fn); },
+  onStatus: cb => { const fn = (_e, s) => cb(s); ipcRenderer.on('settings:status', fn); return () => ipcRenderer.removeListener('settings:status', fn); },
+});

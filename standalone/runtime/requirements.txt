@@ -1,0 +1,9 @@
+# Python 3.12 / Windows。system_helper 仅用标准库；语音功能按需安装。
+faster-whisper>=1.1.0,<2
+sounddevice>=0.4.6,<1
+soundfile>=0.12.1,<1
+numpy>=1.26,<3
+pywin32>=306; sys_platform == "win32"
+# 可选在线 TTS；不可用时自动回退 SAPI。imageio-ffmpeg 用于 MP3 -> WAV。
+edge-tts>=7.0,<8
+imageio-ffmpeg>=0.5.1,<1
