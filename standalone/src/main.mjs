@@ -22,7 +22,7 @@ const assetRoot = app.isPackaged ? process.resourcesPath : root;
 const logger = new Logger(paths.log);
 for (const dir of [paths.data, paths.local, paths.tmp, paths.models]) fs.mkdirSync(dir, { recursive: true });
 let config, state, secrets, llm, capture, ask, auto, helpers, tray, settingsWindow, overlayWindow;
-let apiKey = '', shuttingDown = false;
+let apiKey = '', shuttingDown = false, reopeningSettings = false;
 let overlayHitRects = { pet: null, askbar: null }, overlayDragging = false, overlayInputOpen = false, modelManifest = null;
 // 气泡文案必须由主进程持有：只跟着单次事件传递的话，
 // 后续任何一次不带 bubble 的状态更新都会把气泡清掉，
@@ -218,15 +218,15 @@ function createSettingsWindow() {
   const common={ contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true };
   settingsWindow=new BrowserWindow({width:820,height:900,minWidth:640,minHeight:600,show:false,title:'Game Pet Copilot 设置',backgroundColor:'#f3f6fa',webPreferences:{...common,preload:path.join(root,'ui','settings-preload.cjs')}});
   settingsWindow.setMenuBarVisibility(false);
-  settingsWindow.once('ready-to-show',()=>settingsWindow.show());
-  settingsWindow.loadFile(path.join(root,'ui','settings.html'));
+  const win=settingsWindow;
+  win.once('ready-to-show',()=>{ if(!win.isDestroyed()) win.show(); });
+  win.loadFile(path.join(root,'ui','settings.html'));
   // 点 X 时「隐藏」而不是「销毁」。两个原因：
   //   ① 以前这里只有 closed→settingsWindow=null，托盘的 settingsWindow?.show()
   //      对 null 静默无操作 —— 用户关过一次设置页后，托盘就再也打不开了；
   //   ② ipc.mjs 用窗口的 webContents 做 IPC 来源白名单，重建窗口要同步重绑保护。
   // 真正退出时（quit() 里 shuttingDown=true）才放行关闭。
-  const win=settingsWindow;
-  win.on('close',(e)=>{ if(!shuttingDown){ e.preventDefault(); win.hide(); } });
+  win.on('close',(e)=>{ if(!shuttingDown && !reopeningSettings){ e.preventDefault(); win.hide(); } });
   // 只有「当前那个窗口」关闭时才清引用：兜底重建过的情况下，
   // 旧窗口的 closed 事件迟到时不能把新窗口的引用抹掉。
   win.on('closed',()=>{ if(settingsWindow===win) settingsWindow=null; });
@@ -246,13 +246,32 @@ function configureWindows() {
   overlayWindow.webContents.on('render-process-gone',()=>{ if(!overlayWindow?.isDestroyed()) overlayWindow?.webContents.reload(); });
 }
 /** 托盘 / 二次启动统一走这里：窗口关过（现在是隐藏）或最小化也能正常打开。 */
+let settingsRaiseTimer = null;
 function openSettings() {
-  const wasAlive = !!settingsWindow && !settingsWindow.isDestroyed();
-  if (!wasAlive) createSettingsWindow();
-  if (settingsWindow.isMinimized()) settingsWindow.restore();
+  // 旧窗口可能停在 hidden + minimized 的组合状态（实测 iconic=1、rect=-25600，
+  // restore()/show() 都救不回来），也可能留在旧的虚拟桌面或屏幕外。
+  // 托盘打开一律重建：新窗口必定建在当前桌面、正常层级、屏幕可见区域。
+  const previous = settingsWindow;
+  if (previous && !previous.isDestroyed()) {
+    reopeningSettings = true;
+    previous.close();
+    reopeningSettings = false;
+  }
+  settingsWindow = null;
+  createSettingsWindow();
+  // 短暂置顶再恢复，绕开 Windows 前台锁定导致的「开了但被压在后面」。
+  settingsWindow.setAlwaysOnTop(true);
   settingsWindow.show();
   settingsWindow.focus();
-  logger.info('window','settings_opened',{ via:'tray-or-second-instance', recreated:!wasAlive });
+  clearTimeout(settingsRaiseTimer);
+  settingsRaiseTimer = setTimeout(() => {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.setAlwaysOnTop(false);
+      settingsWindow.focus();
+    }
+    settingsRaiseTimer = null;
+  }, 800);
+  logger.info('window','settings_opened',{ via:'tray-or-second-instance', recreated:true, raised:true });
 }
 function makeTray() {
   const icon=nativeImage.createFromDataURL('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=');

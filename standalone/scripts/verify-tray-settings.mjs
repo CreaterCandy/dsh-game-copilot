@@ -19,8 +19,43 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.TRAY_E2E_PORT || 9357);
-const LOG = path.join(os.homedir(), 'AppData', 'Roaming', 'GamePetCopilot', 'logs', 'app.log');
+// 用独立数据目录跑：不污染老大正在用的配置/日志，也不撞正在运行实例的单实例锁。
+const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-tray-'));
+const LOCAL = path.join(DATA, 'Local');
+fs.mkdirSync(LOCAL, { recursive: true });
+const LOG = path.join(DATA, 'GamePetCopilot', 'logs', 'app.log');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// Windows Z 序硬证据：窗口「可见」不等于「用户看得见」——
+// 被 Chrome 压住时 IsWindowVisible 仍是 1。这里直接查设置窗口在 Z 序的位置。
+const PROBE = `
+import ctypes, json
+from ctypes import wintypes
+u = ctypes.windll.user32
+CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+titles = []
+def cb(h, l):
+    n = u.GetWindowTextLengthW(h)
+    b = ctypes.create_unicode_buffer(n + 1)
+    u.GetWindowTextW(h, b, n + 1)
+    if b.value:
+        titles.append((h, b.value))
+    return True
+u.EnumWindows(CB(cb), 0)
+hit = next(((h, i) for i, (h, t) in enumerate(titles) if 'Game Pet Copilot' in t), None)
+if not hit:
+    print(json.dumps({'found': False}))
+else:
+    h, i = hit
+    ex = u.GetWindowLongW(h, -20)
+    print(json.dumps({'found': True, 'hwnd': h, 'z': i, 'iconic': bool(u.IsIconic(h)),
+                      'topmost': bool(ex & 0x8),
+                      'foreground': u.GetForegroundWindow() == h, 'total': len(titles)}))
+`;
+function probeWindow() {
+  try { return JSON.parse(execFileSync('python', ['-c', PROBE], { encoding: 'utf8' })); }
+  catch { return { found: false }; }
+}
 let pass = 0, fail = 0;
 function verdict(name, ok, detail = '') {
   console.log(`  ${ok ? '✅' : '❌'} ${name}${detail ? '  — ' + detail : ''}`);
@@ -30,7 +65,7 @@ function tailEvents(sinceMs) {
   if (!fs.existsSync(LOG)) return [];
   return fs.readFileSync(LOG, 'utf8').split('\n').filter(Boolean).map(line => {
     try { return JSON.parse(line); } catch { return null; }
-  }).filter(o => o && Number(o.ts) >= sinceMs);
+  }).filter(o => o && Date.parse(o.ts) >= sinceMs);
 }
 
 async function waitForSettingsTarget(timeoutMs = 30000) {
@@ -48,17 +83,20 @@ async function waitForSettingsTarget(timeoutMs = 30000) {
 
 async function main() {
   const electron = path.join(ROOT, 'node_modules', 'electron', 'dist', 'electron.exe');
-  const env = { ...process.env };
+  const env = { ...process.env, APPDATA: DATA, LOCALAPPDATA: LOCAL };
   delete env.ELECTRON_RUN_AS_NODE;
   const spawnOpts = { cwd: ROOT, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env };
-  const child = spawn(electron, ['.', `--remote-debugging-port=${PORT}`], spawnOpts);
+  // --user-data-dir 同时隔离 Electron 单实例锁：否则会撞上老大正在跑的实例，
+  // 新实例 acquireSingleInstanceLock 失败直接退出，CDP 端口开着却没有窗口。
+  const UD = path.join(DATA, 'electron-user-data');
+  const child = spawn(electron, ['.', `--remote-debugging-port=${PORT}`, `--user-data-dir=${UD}`], spawnOpts);
   let appOut = '';
   child.stdout.on('data', d => { appOut += d.toString(); });
   child.stderr.on('data', d => { appOut += d.toString(); });
 
   try {
     const settings = await waitForSettingsTarget();
-    if (!settings) throw new Error('连不上设置页的调试端口');
+    if (!settings) throw new Error('连不上设置页的调试端口\n' + appOut.slice(-3000));
     const ws = new WebSocket(settings.webSocketDebuggerUrl);
     await new Promise(r => ws.addEventListener('open', r));
     let id = 0; const pending = new Map();
@@ -81,6 +119,7 @@ async function main() {
 
     // ── 关闭设置页：触发主进程的 close 事件（preventDefault + hide）──────
     console.log('\n=== 关闭设置页 ===');
+    const before = probeWindow();
     const mark = Date.now();
     await evaluate('window.close()');
     await sleep(1200);
@@ -91,9 +130,25 @@ async function main() {
     console.log('\n=== 触发 second-instance（等价托盘点击）===');
     // 第二个实例会因为单实例锁自动退出；它只是用来触发主进程的 second-instance。
     // 必须用不同的调试端口，否则它自己启动 CDP 失败，来不及触发 second-instance。
-    const second = spawn(electron, ['.', `--remote-debugging-port=${PORT + 1}`], spawnOpts);
-    await sleep(3000);
+    const second = spawn(electron, ['.', `--remote-debugging-port=${PORT + 1}`, `--user-data-dir=${UD}`], spawnOpts);
+    // 置顶只持续 800ms，必须高频采样才抓得到；不能等 3 秒再看。
+    let raised = null;
+    for (let i = 0; i < 40; i++) {
+      await sleep(50);
+      const p = probeWindow();
+      if (p.found && p.topmost && p.z <= 2) { raised = p; break; }
+    }
     try { second.kill(); } catch {}
+    verdict('打开时设置窗口升到 Z 序顶层', !!raised,
+      raised ? JSON.stringify(raised) : '未观察到置顶（窗口可能仍被压在别的窗口后面）');
+    verdict('重建新窗口（不再复用隐藏/最小化的旧窗口）',
+      !!raised && before.found && raised.hwnd !== before.hwnd,
+      `before=${before.hwnd} after=${raised?.hwnd}`);
+    verdict('新窗口不是最小化状态', !!raised && !raised.iconic, JSON.stringify(raised));
+    await sleep(1500);
+    const restored = probeWindow();
+    verdict('随后恢复普通层级（不长期挡住别的窗口）', restored.found && !restored.topmost,
+      JSON.stringify(restored));
 
     const events = tailEvents(mark).filter(o => o.module === 'window' && o.event === 'settings_opened');
     // second-instance 在 CDP 驱动下不一定稳定触发（第二个实例的 argv 传递受调试端口影响），
