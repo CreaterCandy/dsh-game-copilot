@@ -19,7 +19,15 @@ export class AutoSpeaker extends EventEmitter {
     if (meta.isOwnProcess) return '当前是助理自身窗口';
     if (meta.minimized) return '前台窗口已最小化';
     const processName = String(meta.processName || '').toLowerCase();
-    if (!c.auto.anyWindow && !c.auto.games.some(g => g.toLowerCase() === processName || g.toLowerCase() === `${processName}.exe`)) return '当前窗口不在允许列表';
+    // 白名单一旦填了就以它为准，哪怕「任何窗口」勾着——
+    // 旧逻辑里 anyWindow 会盖掉白名单，填了也不生效，等于给了一个假开关。
+    if (c.auto.games.length) {
+      // 两边都去掉 .exe 再比：用户可能填 chrome 也可能填 chrome.exe，
+      // 进程名也可能带也可能不带扩展名，不归一化就会出现「明明填了还是不生效」。
+      const proc = processName.replace(/\.exe$/, '');
+      const hit = c.auto.games.some(g => String(g).toLowerCase().replace(/\.exe$/, '') === proc);
+      if (!hit) return '当前窗口不在允许列表';
+    }
     // idleMs=-1 表示 P/Invoke 检测失败。旧代码把失败归 0，上层只会显示
     // 「系统空闲时间不足」，看起来像用户一直在操作，实际是永远不触发。
     if (meta.idleMs < 0) return '空闲时间检测不可用，自动发言已暂停';
@@ -56,8 +64,16 @@ export class AutoSpeaker extends EventEmitter {
       const quota = state.reserveAutoQuota(c.auto.maxPerHour);
       if (!quota.ok) return this.skip(quota.reason);
       this.lastRunAt = Date.now();
-      await this.ask.submit({ mode: 'auto', image: shot });
-      this.lastHash = shot.hash; this.failures = 0; this.notified = false; this.lastReason = '自动发言运行中';
+      // 把前台程序名和窗口标题一起交给问答层：整屏画面里可能同时有游戏、
+      // 浏览器、命令行，模型需要一句「主人现在在干什么」才不会认错主角。
+      const res = await this.ask.submit({
+        mode: 'auto', image: shot,
+        context: { app: meta.processName, title: meta.title },
+      });
+      this.lastHash = shot.hash; this.failures = 0; this.notified = false;
+      // 静默是自动陪伴的正常结果（看过了，没什么可说的）。
+      // 记录成「运行中」会让人以为它一直在滔滔不绝。
+      this.lastReason = res && res.silent ? '刚看过，没什么要说的' : '自动发言运行中';
       state.patch({ lastForegroundProcess: meta.processName, lastSkipReason: this.lastReason });
     } catch (e) {
       this.failures++;

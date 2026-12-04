@@ -1,4 +1,35 @@
 import { EventEmitter } from 'node:events';
+import { sceneOf, trimTitle } from './scene.mjs';
+import { DEFAULT_PERSONA } from './config.mjs';
+
+// 「没什么可说」的暗号。以前自动发言靠提示词说「无需打扰就不要重复建议」，
+// 模型很听话地输出「按你的要求，无需打扰，不作提示」——这句话照样被念了出来，
+// 而且听上去像在念报告。改成让它只回一个标记，代码看到就彻底静音。
+export const PASS_MARK = '[[PASS]]';
+
+// 这条口吻规则永远追加，用户改了自己的「助手设定」也不会丢——
+// 它决定的是「她有没有眼睛」这件事，不是人设偏好。
+// 不然后台日志里那句「当前画面仍是B站上的…」会被用户当成「你在看我发的截图」。
+export const SCREEN_VOICE_RULE = '你看得见屏幕：画面是你自己亲眼看到的，不是主人发给你的图片。'
+  + '所以永远不要说「你发的截图」「当前画面」「根据图片」「这张图」这类话，'
+  + '直接说「我看到你……」或者「你这一步……」；不确定就凑近看看、问一句。';
+
+// 自动发言的提问。不再限定游戏，也不许它汇报「我看了但不说」。
+export const AUTO_PROMPT = '低头看一眼主人此刻的屏幕。'
+  + '如果他卡住了、走错路了，或者正看到有意思的剧情、有个能顺手帮上的点，就用一两句口语接一句；'
+  + `没什么值得说的，就只回复 ${PASS_MARK}，一个字都不要多写，也别解释为什么不说。`;
+
+export function isPass(text) {
+  // 模型经常给暗号加装饰：代码块包裹、句末句号、大小写变化。
+  // 严格相等会漏掉这些，结果就是「我不说话」照样被念出来。
+  const t = String(text || '')
+    .trim()
+    .replace(/^```[a-zA-Z]*\s*/, '')
+    .replace(/\s*```$/, '')
+    .trim()
+    .replace(/[。．.!！\s]+$/, '');
+  return t === PASS_MARK || /^\[{1,2}\s*PASS\s*\]{1,2}$/i.test(t);
+}
 
 // 句子终止符：流式收到这些字符就说明一句话可以拿去合成了。
 const SENTENCE_END = '。！？；!?;\n';
@@ -48,13 +79,16 @@ export class AskService extends EventEmitter {
     if (!this.current) return;
     this.current.controller.abort(); this.current = null; this._set('idle', { bubble: '', bubbleKind: 'info', notice: reason });
   }
-  async submit({ mode, text, image = null }) {
+  async submit({ mode, text, image = null, context = null }) {
     if (!['clipboard', 'type', 'voice', 'auto'].includes(mode)) throw new Error('无效问答来源');
     this.cancel(mode === 'auto' ? '手动问答已接管' : '已开始新的问答');
     const cfg = this.getConfig();
     const controller = new AbortController();
     const run = { mode, controller }; this.current = run;
-    this._set('thinking', { bubble: mode === 'auto' ? '正在看看画面…' : '正在思考…', bubbleKind: 'info' });
+    // 自动发言是「偷偷看一眼」，不该在界面上留任何痕迹：
+    // 以前这里无差别弹「正在看看画面…」，模型决定不说话时又没有内容接上，
+    // 用户看到的就是气泡闪一下再空掉，像卡了一下。
+    if (mode !== 'auto') this._set('thinking', { bubble: '正在思考…', bubbleKind: 'info' });
     try {
       let prompt = typeof text === 'string' ? text.trim() : '';
       if (mode === 'clipboard') prompt = (await this.getText()) || '';
@@ -71,12 +105,12 @@ export class AskService extends EventEmitter {
             shot = await this.capture.screenShot();
           } catch (e) {
             this.log?.warn('capture', 'screen_shot_failed', { mode, error: e.message });
-            this.emit('notice', '未能获取当前屏幕，已按纯文字回答');
+            this.emit('notice', '这次没看到屏幕，先按文字回你');
           }
         } else if (mode === 'type') {
           // 打字提问时焦点已经在小窗上，事后再抓前台只能抓到自己。
           // 画面由主进程在抢焦点之前预取，这里拿不到就退回纯文字回答。
-          this.emit('notice', '未能获取当前画面，已按纯文字回答');
+          this.emit('notice', '这次没看到屏幕，先按文字回你');
         } else {
           // 语音提问同样要能看画面。以前这里写着 mode !== 'voice'，
           // 结果语音问答永远只发纯文字，模型自然回答「我看不到你的屏幕」——
@@ -100,13 +134,13 @@ export class AskService extends EventEmitter {
                 // 目标可能已经退到后台，不能再断言「它还在前台」——
                 // 前台现在是助理自己，断言必然失败，画面就永远拿不到。
                 shot = await this.capture.prefetchForeground(fallback, { requireForeground: false });
-                if (shot) this.emit('notice', '当前焦点在助理窗口，已改用最近使用的窗口画面');
+                if (shot) this.emit('notice', '焦点在我自己身上，改用刚才那个窗口的画面');
               } catch (e) {
                 this.log?.warn('capture', 'ask_capture_failed', { mode, error: e.message });
                 shot = null;
               }
             }
-            if (!shot) this.emit('notice', '当前焦点在助理窗口，已按纯文字回答');
+            if (!shot) this.emit('notice', '焦点在我自己身上，这次先按文字回你');
           } else if (meta) {
             try {
               // 这里刻意不做「前台是否还是它」的断言（allowedCapture 会断言）：
@@ -119,22 +153,33 @@ export class AskService extends EventEmitter {
               this.log?.warn('capture', 'ask_capture_failed', { mode, error: e.message });
               shot = null;
             }
-            if (!shot) this.emit('notice', '未能获取当前画面，已按纯文字回答');
+            if (!shot) this.emit('notice', '这次没看到屏幕，先按文字回你');
           } else {
-            this.emit('notice', '未能获取当前画面，已按纯文字回答');
+            this.emit('notice', '这次没看到屏幕，先按文字回你');
           }
         }
       }
       if (mode === 'auto' && !shot) throw new Error('自动发言需要有效画面');
-      // persona 必须真的发给模型，否则用户在设置页写的「助手设定」形同虚设，
-      // 模型不知道自己是游戏助手，回答就会又长又跑题。
-      const persona = String(cfg.persona || '').trim();
-      const messages = [];
-      if (persona) messages.push({ role: 'system', content: persona });
+      // persona 必须真的发给模型，否则用户在设置页写的「助手设定」形同虚设。
+      // 用户没写（空串）时用陪伴型默认人设，不再是「《幸福工厂》游戏助手」——
+      // 那句话会让模型认定自己只负责一个游戏，看见别的画面就判「不归我管」。
+      const persona = String(cfg.persona || '').trim() || DEFAULT_PERSONA;
+      const messages = [{ role: 'system', content: `${persona}\n\n${SCREEN_VOICE_RULE}` }];
       messages.push(...this.history);
-      messages.push({ role: 'user', content: prompt || '观察当前画面，给出一条简短、可操作的《幸福工厂》提示；如果无需打扰就不要重复建议。' });
+      let userText = prompt;
+      if (mode === 'auto') {
+        // 把「她现在在干什么」一并告诉模型。整屏截图里同时有游戏、浏览器、
+        // 命令行时，模型分不清哪个是主角；一句场景标签比让它自己猜准得多。
+        const scene = sceneOf(context?.app, context?.title);
+        const detail = trimTitle(context?.title);
+        userText = AUTO_PROMPT + `\n（主人现在${scene.label}${detail ? `，窗口标题：${detail}` : ''}）`;
+      }
+      messages.push({ role: 'user', content: userText });
 
       // 逐句派发：每凑够一句就送 TTS，不用等整段生成完。
+      // 自动发言例外：它的正文可能就是一个「我不说话」的暗号，
+      // 边收边念会把暗号念出来，等看清全文再决定要不要出声。
+      const streamable = mode !== 'auto';
       let spoken = 0;
       const splitter = new SentenceSplitter(sentence => {
         if (this.current !== run) return;
@@ -145,8 +190,15 @@ export class AskService extends EventEmitter {
         messages,
         image: shot,
         signal: controller.signal,
-        onDelta: (delta) => { if (this.current === run) splitter.push(delta); },
+        onDelta: streamable ? (delta) => { if (this.current === run) splitter.push(delta); } : undefined,
       });
+      if (mode === 'auto' && isPass(result.text)) {
+        // 看过、没事、不打扰：整体静默，连状态都不发。
+        // 不发 state 才能让界面上原来显示的内容（上一轮的回答气泡、人物动作）原封不动。
+        this.log?.info('ask', 'auto_silent', { scene: context?.app ? sceneOf(context.app, context.title).key : 'unknown' });
+        if (this.current === run) this.current = null;
+        return { silent: true, text: '' };
+      }
       splitter.flush();
       // 端点不支持流式时 onDelta 一次都不会触发，
       // 这时必须把整段回答当成一句送出去，否则语音会整个丢掉。
@@ -165,8 +217,14 @@ export class AskService extends EventEmitter {
     } catch (e) {
       if (this.current !== run || e.code === 'cancelled') return null;
       const message = e.code === 'foreground-changed' ? e.message : `问答失败：${e.message}`;
-      this._set('idle', { bubble: message, bubbleKind: 'error' });
-      this.emit('error', { mode, code: e.code || 'ask-failed', message });
+      // 自动发言失败只进日志和状态（由 AutoSpeaker 负责熔断），
+      // 不弹错误气泡：它每隔一分钟就试一次，弹一次就够烦的了。
+      if (mode !== 'auto') {
+        this._set('idle', { bubble: message, bubbleKind: 'error' });
+        this.emit('error', { mode, code: e.code || 'ask-failed', message });
+      } else {
+        this.log?.warn('ask', 'auto_failed', { error: e.message, code: e.code || 'ask-failed' });
+      }
       throw e;
     } finally {
       if (this.current === run) {

@@ -53,16 +53,21 @@ export class LlmClient {
       // 图必须和提问放在同一条 user 消息里。
       // 以前是 push 一条独立的 user 消息（question 在前、带图在后），
       // 变成两条连续 user，模型容易把带图那条当成新问题，答非所问。
+      //
+      // 附言刻意不写「用户发来的截图」「当前画面」：这两个说法会被模型学去，
+      // 张嘴就是「你发我的截图里…」，陪伴感立刻变成审图工具。
+      // 这里统一说成「你自己看到的屏幕」，和 system 里的口吻规则对齐。
+      const NOTE = '这就是你自己看到的屏幕，不用等主人另外描述。';
       const part = { type: 'image_url', image_url: { url: image.dataUrl } };
       const last = content[content.length - 1];
       if (last && last.role === 'user') {
         const text = typeof last.content === 'string' ? last.content : '';
         last.content = [
-          { type: 'text', text: `${text}\n\n请结合当前前台画面回答上面的问题。` },
+          { type: 'text', text: `${text}\n\n${NOTE}` },
           part,
         ];
       } else {
-        content.push({ role: 'user', content: [{ type: 'text', text: '请结合当前前台画面回答问题。' }, part] });
+        content.push({ role: 'user', content: [{ type: 'text', text: NOTE }, part] });
       }
     }
     return content;

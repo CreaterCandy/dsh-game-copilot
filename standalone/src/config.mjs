@@ -10,13 +10,22 @@ export function overlaySizeForWidth(width) {
   return { width: w, height: Math.round(w * OVERLAY_BASE.height / OVERLAY_BASE.width) };
 }
 
+// 默认人设：陪伴型，不绑定任何一款游戏。
+// 旧默认是「你是《幸福工厂》的游戏助手」，结果模型看见 B 站视频会判定
+// 「不是目标游戏，不归我管」，主动陪伴直接变成主动拒绝。
+export const DEFAULT_PERSONA = '你是主人电脑右下角的一只陪伴小宠，有自己的小性子，不是工具。'
+  + '主人的游戏、工作、追剧、写代码你都能搭上话，懂一点生活常识和网络梗。'
+  + '说话短、口语化，像坐在旁边随口聊两句：不列条目、不加标题、不念说明书，也不用敬语。';
+
 export const DEFAULTS = {
   schemaVersion: 1,
   api: { baseURL: 'https://api.openai.com/v1', model: 'gpt-4o-mini', vision: true, captureScope: 'screen', maxTokens: 512, timeoutSec: 60, imageFormat: 'image_url', keyEncrypted: '' },
-  persona: '你是《幸福工厂》的游戏助手。回答简短、直接、用中文。',
+  persona: DEFAULT_PERSONA,
   hotkeys: { clipboardAsk: 'alt+v', typeAsk: 'alt+x', toggleOverlay: 'ctrl+alt+h' },
   voice: { enabled: true, backend: 'auto', voice: 'Xiaoxiao', rate: 1.0, asrModel: 'small', maxRecordSec: 60, inputDevice: '' },
-  auto: { enabled: true, consent: false, intervalSec: 60, idleSec: 5, anyWindow: false, games: [], maxPerHour: 60 },
+  // anyWindow 默认为 true：陪伴是全天候的，不是只陪某一款游戏。
+  // 真在意隐私的人可以关掉它、只填几个进程名，那时白名单才生效。
+  auto: { enabled: true, consent: false, intervalSec: 60, idleSec: 5, anyWindow: true, games: [], maxPerHour: 60 },
   overlay: { width: OVERLAY_BASE.width, height: OVERLAY_BASE.height },
   memory: { limit: 3 },
 };

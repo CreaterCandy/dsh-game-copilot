@@ -11,6 +11,7 @@ import { redact } from '../src/log.mjs';
 import { LlmClient, LlmError, SseTextReader } from '../src/llm.mjs';
 import { AutoSpeaker } from '../src/auto.mjs';
 import { AskService, SentenceSplitter } from '../src/ask.mjs';
+import { sceneOf, trimTitle } from '../src/scene.mjs';
 import { BubbleState } from '../src/bubble.mjs';
 import { CaptureService } from '../src/capture.mjs';
 
@@ -105,7 +106,13 @@ test('自动发言隐私门禁', async () => {
   const auto=new AutoSpeaker({getConfig:()=>cfg,getState:()=>state,capture,ask:{current:null,submit:async()=>{}},apiReady:()=>true});
   const meta=await capture.meta(); assert.equal(auto.canRun(meta),null);
   cfg.auto.consent=false; assert.match(auto.canRun(meta),/隐私/);
-  cfg.auto.consent=true; cfg.auto.games=[]; assert.match(auto.canRun(meta),/为空/);
+  cfg.auto.consent=true;
+  // 默认就是全场景陪伴：不填白名单、也不勾「任何窗口」，等于没范围 → 拦住是合理的
+  cfg.auto.anyWindow=false; cfg.auto.games=[]; assert.match(auto.canRun(meta),/为空/);
+  // 陪伴缺省：任何窗口都算
+  cfg.auto.anyWindow=true; assert.equal(auto.canRun(meta),null);
+  // 填了白名单就以白名单为准，哪怕「任何窗口」勾着
+  cfg.auto.games=['other.exe']; assert.match(auto.canRun(meta),/不在允许列表/);
 });
 test('自动发言 tick 不被自身 running 标志锁死', async () => {
   // 回归：tick() 在调 canRun() 之前已经把 running=true；旧版 canRun 又检查
@@ -188,16 +195,39 @@ test('SSE 解析只取正文，不把思考过程混进气泡和语音', () => {
 
 test('助手设定（persona）必须真的发给模型', async () => {
   const cfg = structuredClone(DEFAULTS);
-  cfg.persona = '你是《幸福工厂》游戏助手，说话简短。';
+  cfg.persona = '你是主人桌上的猫，说话简短。';
   let sent = null;
   const llm = { chat: async ({ messages }) => { sent = messages; return { text: '好', usage: {} }; } };
   const capture = { meta: async () => ({ isOwnProcess: false, hwnd: 1, rect: null }) };
   const service = new AskService({ llm, capture, getConfig: () => cfg, getText: async () => '', logger: null });
   await service.submit({ mode: 'type', text: '问题' });
   assert.equal(sent[0].role, 'system');
-  assert.equal(sent[0].content, cfg.persona);
+  // 用户写的人设必须原样在最前面
+  assert.ok(sent[0].content.startsWith(cfg.persona), '用户设定必须原样发送');
+  // 「她看得见屏幕、别说你发的截图」是产品口吻规则，用户设定覆盖不掉
+  assert.match(sent[0].content, /你看得见屏幕/);
   assert.equal(sent.at(-1).role, 'user');
   assert.equal(sent.at(-1).content, '问题');
+});
+
+test('用户没写人设时用陪伴型默认人设，不再是幸福工厂游戏助手', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  cfg.persona = '';
+  let sent = null;
+  const llm = { chat: async ({ messages }) => { sent = messages; return { text: '嗯', usage: {} }; } };
+  const service = new AskService({ llm, capture: { meta: async () => ({}) }, getConfig: () => cfg, getText: async () => '', logger: null });
+  await service.submit({ mode: 'type', text: '在吗' });
+  assert.match(sent[0].content, /陪伴/);
+  assert.doesNotMatch(sent[0].content, /幸福工厂/);
+});
+
+test('看图附言不写「你发的截图」「当前画面」，改用自己看到的屏幕', () => {
+  const cfg = structuredClone(DEFAULTS);
+  const llm = new LlmClient({ getConfig: () => cfg, getApiKey: () => 'k', logger: null });
+  const built = llm.buildMessages([{ role: 'user', content: '这是什么' }], { dataUrl: 'data:image/jpeg;base64,AAA' });
+  const text = built.at(-1).content.find(p => p.type === 'text').text;
+  assert.match(text, /你自己看到的屏幕/);
+  assert.doesNotMatch(text, /你发的|当前前台画面|截图/);
 });
 
 test('语音提问也要带截图，否则模型只会说看不到屏幕', async () => {
@@ -274,7 +304,7 @@ test('语音提问：前台是助理自己时，退到最近使用的外部窗�
   assert.equal(prefetchArgs.meta, fallback);
   // 目标已经退到后台，不能再断言「它还在前台」，否则必然失败拿不到画面
   assert.equal(prefetchArgs.opts.requireForeground, false);
-  assert.ok(notices.some(m => m.includes('最近使用的窗口')));
+  assert.ok(notices.some(m => m.includes('刚才那个窗口') || m.includes('改用')));
 });
 
 test('语音提问：既没有预取图也没有外部窗口时，明确提示降级为纯文字', async () => {
@@ -291,7 +321,7 @@ test('语音提问：既没有预取图也没有外部窗口时，明确提示�
   service.on('notice', m => notices.push(m));
   await service.submit({ mode: 'voice', text: '看看屏幕' });
   assert.equal(received, null, '没有画面时不能编一张图出来');
-  assert.ok(notices.some(m => m.includes('纯文字')), '降级必须有提示，否则用户只看到模型说看不到屏幕');
+  assert.ok(notices.some(m => m.includes('文字')), '降级必须有提示，否则用户只看到模型说看不到屏幕');
 });
 
 test('前台窗口记录：助理自己的窗口不算外部窗口，但 Z 序里的最近外部窗口要记住', () => {
@@ -353,4 +383,65 @@ test('错误气泡仍然按 autoHideMs 自动收起', async () => {
   bubble.patch({ bubble: '出错了', bubbleKind: 'error' });
   await new Promise(r => setTimeout(r, 60));
   assert.equal(bubble.snapshot().bubble, '');
+});
+
+test('场景识别：把前台进程与标题翻成「她在干什么」', () => {
+  assert.equal(sceneOf('chrome.exe', '纸牌屋 第一季 - 哔哩哔哩').key, 'video');
+  assert.equal(sceneOf('FactoryGameSteam-Win64-Shipping.exe', 'Satisfactory').key, 'game');
+  assert.equal(sceneOf('WINWORD.EXE', '美丽乡村报告.docx - Word').key, 'doc');
+  assert.equal(sceneOf('Code.exe', 'main.mjs - Visual Studio Code').key, 'code');
+  assert.equal(sceneOf('', '').key, 'other');
+  // 标题过长要截断，避免把整条网页标题塞进请求
+  assert.equal(trimTitle('a'.repeat(80), 60).length, 61);
+});
+
+test('自动发言遇到 [[PASS]] 时彻底静音：不播报、不进历史', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  let sent = null;
+  const llm = { chat: async ({ messages }) => { sent = messages; return { text: '[[PASS]]', usage: {} }; } };
+  const service = new AskService({ llm, capture: {}, getConfig: () => cfg, getText: async () => '', logger: null });
+  const speech = [], answers = [];
+  service.on('speech', s => speech.push(s));
+  service.on('answer', a => answers.push(a));
+  const res = await service.submit({
+    mode: 'auto',
+    image: { dataUrl: 'data:image/jpeg;base64,AAA', bytes: 3 },
+    context: { app: 'chrome.exe', title: '纸牌屋 第一季 - 哔哩哔哩' },
+  });
+  assert.equal(res.silent, true);
+  assert.equal(speech.length, 0, '静默时一个字都不该念');
+  assert.equal(answers.length, 0, '静默时不该产生一次「回答」');
+  assert.equal(service.history.length, 0, '静默不该写进对话历史');
+  assert.equal(service.status, 'idle');
+  // 场景标签要随请求发出去，模型才知道主人此刻在看视频而不是在打游戏
+  const user = sent.at(-1).content;
+  assert.match(user, /在看视频/);
+  assert.match(user, /哔哩哔哩/);
+});
+
+test('自动发言真的要说时照常播报，且不再限定《幸福工厂》', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  let sent = null;
+  const llm = { chat: async ({ messages }) => { sent = messages; return { text: '这段是纸牌屋的经典开场，别急着快进。', usage: {} }; } };
+  const service = new AskService({ llm, capture: {}, getConfig: () => cfg, getText: async () => '', logger: null });
+  const speech = [];
+  service.on('speech', s => speech.push(s.sentence));
+  const res = await service.submit({
+    mode: 'auto',
+    image: { dataUrl: 'data:image/jpeg;base64,AAA', bytes: 3 },
+    context: { app: 'chrome.exe', title: '纸牌屋 第一季 - 哔哩哔哩' },
+  });
+  assert.equal(res.silent, undefined);
+  assert.ok(speech.length >= 1, '该说话时必须真的念出来');
+  assert.doesNotMatch(sent.at(-1).content, /幸福工厂/);
+});
+
+test('静默暗号容忍模型的小修饰（代码块/句号/单层方括号）', async () => {
+  const { isPass } = await import('../src/ask.mjs');
+  for (const t of ['[[PASS]]', ' [[PASS]] ', '[[PASS]]。', '```\n[[PASS]]\n```', '[PASS]', '[[pass]]']) {
+    assert.equal(isPass(t), true, `应识别为静默：${JSON.stringify(t)}`);
+  }
+  for (const t of ['', '[[PASS]] 因为没什么可说的', '我看到你在看纸牌屋']) {
+    assert.equal(isPass(t), false, `不该误判为静默：${JSON.stringify(t)}`);
+  }
 });
