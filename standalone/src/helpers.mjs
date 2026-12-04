@@ -8,6 +8,10 @@ const DELAYS = [1000, 2000, 4000, 8000, 15000];
 export class JsonlProcess extends EventEmitter {
   constructor(name, { command, args, logger, onEvent, env = {} }) {
     super(); this.name = name; this.command = command; this.args = args; this.log = logger; this.onEvent = onEvent; this.env = env;
+    // 每次 request() 都会临时挂一个 message 监听器。语音播放时
+    // 「停上一段 + 合成下一段 + 录音」会同时有好几个请求在飞，
+    // 默认上限 10 个会刷 MaxListenersExceededWarning，淹掉真正的报错。
+    this.setMaxListeners(64);
     this.child = null; this.buffer = ''; this.restartTimes = []; this.stopped = false; this.lastHeartbeat = 0; this.timer = null; this.health = 'stopped';
   }
   start() {

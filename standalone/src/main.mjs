@@ -114,19 +114,27 @@ async function openTypeAsk() {
   if (!overlayWindow) return;
   // 先记住当前前台窗口再让小窗抢焦点：小窗一旦聚焦，前台就变成它自己，
   // 事后无论怎么查都只能看到自己，截图功能就废了。
+  //
+  // 顺序有讲究：fgMeta 必须在 focus() 之前跑完，否则查到的就是小窗自己；
+  // 但画面抓取可以放到后面并行——它按句柄直接抓那个窗口，不依赖谁是前台。
+  // 以前是 focus() 在前、预取在后，而预取第一步就是 assertForeground()
+  // （重新查一次前台），这时前台已经是小窗，断言必然抛「捕获期间前台窗口已变化」
+  // ——100% 必然失败，跟用户操作无关。日志里两次 type_prefetch_failed 就是这么来的。
   const meta = await capture.fgMeta().catch(e => { logger.warn('capture', 'fg_failed', { error: e.message }); return null; });
   const target = (meta && !meta.isOwnProcess) ? meta : capture.lastForeignMeta();
+  if (target) startTypeShot(target);
   overlayInputOpen = true;
   setOverlayMousePassthrough(false);
   overlayWindow.setFocusable(true);
   if (!overlayWindow.isVisible()) overlayWindow.show();
   overlayWindow.focus();
   overlayWindow.webContents.send('overlay:command', { type:'show-type' });
-  if (target) startTypeShot(target);
 }
 function startTypeShot(meta) {
   const seq = ++typeShotSeq;
-  typeShotTask = capture.prefetchForeground(meta)
+  // requireForeground:false：目标窗口此刻可能已经不是前台了（小窗刚抢过焦点），
+  // 再断言「它还在前台」必然失败，画面就永远拿不到。
+  typeShotTask = capture.prefetchForeground(meta, { requireForeground: false })
     .then(img => { if (seq === typeShotSeq) typeShotImage = img; return img; })
     .catch(e => { logger.warn('capture', 'type_prefetch_failed', { error: e.message }); if (seq === typeShotSeq) typeShotImage = null; return null; });
 }
@@ -135,6 +143,33 @@ async function takeTypeShot() {
   if (task) { try { await task; } catch { /* 预取失败就退回纯文字回答 */ } }
   const image = typeShotImage;
   typeShotImage = null; typeShotTask = null;
+  return image;
+}
+
+/**
+ * 语音提问的画面必须在「按下 CapsLock 的那一刻」就抓好。
+ *
+ * 等识别完再查前台已经晚了：那会儿助理自己的小窗/设置页可能已经抢走焦点，
+ * 查到的永远是它自己 → 模型收到纯文字 → 回答「我看不到你的屏幕」。
+ * 这里的画面是按下瞬间的，比识别结束时新一点点，但比完全没有强得多。
+ */
+let voiceShotTask = null, voiceShotImage = null, voiceShotSeq = 0;
+function startVoiceShot() {
+  const seq = ++voiceShotSeq;
+  voiceShotTask = (async () => {
+    const meta = await capture.fgMeta().catch(e => { logger.warn('capture', 'voice_fg_failed', { error: e.message }); return null; });
+    if (!meta) return null;
+    const target = (!meta.isOwnProcess) ? meta : capture.lastForeignMeta();
+    if (!target) return null;
+    return capture.prefetchForeground(target, { requireForeground: false });
+  })().then(img => { if (seq === voiceShotSeq) voiceShotImage = img; return img; })
+    .catch(e => { logger.warn('capture', 'voice_prefetch_failed', { error: e.message }); if (seq === voiceShotSeq) voiceShotImage = null; return null; });
+}
+async function takeVoiceShot() {
+  const task = voiceShotTask;
+  if (task) { try { await task; } catch { /* 预取失败就退回纯文字回答 */ } }
+  const image = voiceShotImage;
+  voiceShotImage = null; voiceShotTask = null;
   return image;
 }
 function clampOverlay() {
@@ -209,6 +244,8 @@ function setupVoice() {
     if(msg.type==='ptt.down'&&!msg.payload?.suppressed){
       const id=msg.payload?.eventId; if(voiceDownId===id)return; voiceDownId=id;
       voicePending=true; emitState({voiceStatus:'starting',voiceUnavailable:false});
+      // 按下的瞬间就抓好画面：这一刻前台一定是用户正在看的那个窗口。
+      startVoiceShot();
       helpers.voice?.start();
       helpers.voice?.request('record.start',{maxRecordSec:config.voice.maxRecordSec},15000).catch(e=>{voicePending=false;voiceActive=false;emitState({voiceStatus:'idle',bubble:'录音启动失败：'+e.message,bubbleKind:'error'});});
     } else if(msg.type==='ptt.up'){
@@ -221,7 +258,12 @@ function setupVoice() {
   helpers.system.on('message',msg=>{if(msg.type==='ptt.unavailable'){emitState({voiceUnavailable:true,bubble:'Caps Lock 按住说话不可用：'+(msg.payload?.message||'钩子安装失败'),bubbleKind:'error'});}});
   helpers.voice.on('message',msg=>{
     if(msg.type==='voice.recording'){voiceActive=true;voicePending=false;emitState({voiceStatus:'recording'});}
-    if(msg.type==='voice.transcript'){const text=msg.payload?.text||'';if(text)ask.submit({mode:'voice',text}).catch(()=>{});else emitState({voiceStatus:'idle',bubble:'没有识别到语音内容',bubbleKind:'info'});}
+    if(msg.type==='voice.transcript'){
+      const text=msg.payload?.text||'';
+      // 带上按下 CapsLock 时抓好的画面；抓不到就在 ask 里走补救路径。
+      if(text) takeVoiceShot().then(image=>ask.submit({mode:'voice',text,image})).catch(()=>{});
+      else emitState({voiceStatus:'idle',bubble:'没有识别到语音内容',bubbleKind:'info'});
+    }
     if(msg.type==='voice.error'){
       voiceActive=false;voicePending=false;
       // 「没听到声音」和「识别不出内容」是两种完全不同的问题，
@@ -322,6 +364,9 @@ else {
       }
     });
     ask.on('answer',()=>{ answerStreaming=false; maybeHideAnswer(); });
+    // 降级提示以前没有任何监听者，用户只看到模型说「我看不到你的屏幕」，
+    // 完全不知道是助理没截到图。把提示接到气泡上，至少让人知道发生了什么。
+    ask.on('notice',message=>{ emitState({ bubble: String(message||''), bubbleKind:'info' }); });
     helpers=createHelpers({root:assetRoot,logger,onEvent:()=>{},onUnstable:()=>{emitState({helperError:true,voiceStatus:'idle'});state.patch({autoPausedUntil:Date.now()+900000});sendStatus('系统辅助进程反复异常，已临时暂停自动发言',true);}});
     // 轻量前台查询优先走 Python（ctypes，约 200ms），没有 Python 才退回 PowerShell。
     capture.python = helpers.python;

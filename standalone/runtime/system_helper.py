@@ -20,8 +20,14 @@ WM_SYSKEYUP = 0x0105
 HC_ACTION = 0
 VK_CAPITAL = 0x14
 CAPS_HOLD_SEC = 0.30
+# 按下之后超过这个秒数还没等到 up，说明上一轮的按键尾巴被别的软件吃掉了。
+# 不复位的话 _caps_down 会一直为 True，之后每次 CapsLock 都被当成「自动重复」吞掉。
+CAPS_STALE_SEC = 1.5
 DOWN_MESSAGES = {WM_KEYDOWN, WM_SYSKEYDOWN}
 UP_MESSAGES = {WM_KEYUP, WM_SYSKEYUP}
+# KBDLLHOOKSTRUCT.flags：注入事件（我们自己回放出来的）会带这个标志。
+# 钩子必须放行它们，否则回放进去的按键会被同一个钩子再吞一次，等于没按。
+LLKHF_INJECTED = 0x10
 
 
 def now_ms() -> int:
@@ -101,6 +107,7 @@ class CapsLockHook:
         self.shutdown = threading.Event()
         self._state_lock = threading.RLock()
         self._caps_down = False
+        self._caps_down_at = 0.0
         self._suppressed = False  # 协议兼容字段；新版不再吞修饰键。
         self._ptt_active = False
         self._caps_timer = None
@@ -129,14 +136,35 @@ class CapsLockHook:
             self._ptt_active = True
             self._event("ptt.down")
 
+    def _reset_caps(self) -> None:
+        """把一次 CapsLock 按键的跟踪状态清干净。"""
+        timer = self._caps_timer
+        self._caps_timer = None
+        if timer:
+            timer.cancel()
+        self._caps_down = False
+        self._caps_down_at = 0.0
+        self._caps_down_message = None
+        self._caps_down_data = None
+
     def _handle_caps(self, message: int, data: "KBDLLHOOKSTRUCT") -> str:
         """CapsLock 短按回放为正常切换，长按转为 PTT。"""
         is_down = message in DOWN_MESSAGES
         with self._state_lock:
             if is_down:
                 if self._caps_down:
-                    return "swallow"  # 自动重复不触发第二次。
+                    # 正常的自动重复：吞掉，不触发第二次。
+                    # 但有一种情况是上一轮的 up 被别的软件吃掉了——
+                    # _caps_down 会一直为 True，之后每次 CapsLock 都被当成重复吞掉，
+                    # 表现就是「大写锁定改不回来，按键完全没用」。
+                    # 判据：已经过去很久（远超自动重复间隔）而且 PTT 没在跑。
+                    if (not self._ptt_active
+                            and (time.monotonic() - self._caps_down_at) > CAPS_STALE_SEC):
+                        self._reset_caps()
+                    else:
+                        return "swallow"
                 self._caps_down = True
+                self._caps_down_at = time.monotonic()
                 self._ptt_active = False
                 self._caps_down_message = message
                 self._caps_down_data = (data.vkCode, data.scanCode, data.flags,
@@ -153,23 +181,72 @@ class CapsLockHook:
             if timer:
                 timer.cancel()
             self._caps_down = False
+            self._caps_down_at = 0.0
             if self._ptt_active:
                 self._ptt_active = False
                 self._event("ptt.up", reason="caps_up")
                 return "swallow"
-            return "replay"  # 短按：把原始 down/up 交还系统，正常切换大小写。
+            return "replay"  # 短按：回放一次，系统正常切换大小写。
+
+    def _inject_caps_tap(self) -> bool:
+        """用 SendInput 注入一次完整的 CapsLock「按下+释放」。
+
+        注入出来的事件会再经过我们自己的低级钩子，
+        所以钩子里必须放行带 LLKHF_INJECTED 标志的事件，
+        否则回放进去的按键会被同一个钩子再吞一次，等于没按。
+        """
+        user32 = self._user32
+        if user32 is None:
+            return False
+        try:
+            # 签名只在能设置的地方设置一次；测试替身不支持时跳过。
+            try:
+                user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+                user32.SendInput.restype = wintypes.UINT
+            except AttributeError:
+                pass
+            events = (INPUT * 2)()
+            events[0].type = INPUT_KEYBOARD
+            events[0].u.ki.wVk = VK_CAPITAL
+            events[0].u.ki.wScan = 0
+            events[0].u.ki.dwFlags = 0
+            events[1].type = INPUT_KEYBOARD
+            events[1].u.ki.wVk = VK_CAPITAL
+            events[1].u.ki.wScan = 0
+            events[1].u.ki.dwFlags = KEYEVENTF_KEYUP
+            sent = user32.SendInput(2, events, ctypes.sizeof(INPUT))
+            if sent != 2:
+                log("caps_inject_failed", sent=int(sent), error=ctypes.get_last_error())
+                return False
+            return True
+        except Exception as exc:
+            log("caps_inject_error", error=repr(exc))
+            return False
 
     def _replay_caps_tap(self, up_message: int, up_lparam: int) -> None:
-        """仅在当前 hook 回调内回放，不合成全局按键、不产生递归。"""
+        """短按回放：让系统像被正常点按一样切换一次大小写。
+
+        以前这里用 CallNextHookEx 转发原始事件，但参数位置传错了：
+        CallNextHookEx 的签名是 (hhk, nCode, wParam, lParam)，
+        旧代码把「消息类型」塞进了 nCode、把 wParam 写成 0，
+        下游钩子拿到的是 nCode=WM_KEYDOWN / wParam=0 的畸形事件，
+        系统根本收不到一次完整的 CapsLock 按下——
+        结果就是「软件一打开，大写锁定就再也切不回来」。
+
+        现在优先用 SendInput 注入（可靠，不依赖钩子链的顺序），
+        注入失败再退回转发原始事件（这次参数放对位置）。
+        """
         down_message = self._caps_down_message
         down_data = self._caps_down_data
         self._caps_down_message = None
         self._caps_down_data = None
         if down_message is None or down_data is None:
             return
+        if self._inject_caps_tap():
+            return
         replayed = KBDLLHOOKSTRUCT(*down_data)
-        self._user32.CallNextHookEx(self._hook, down_message, 0, ctypes.addressof(replayed))
-        self._user32.CallNextHookEx(self._hook, up_message, 0, up_lparam)
+        self._user32.CallNextHookEx(self._hook, HC_ACTION, down_message, ctypes.addressof(replayed))
+        self._user32.CallNextHookEx(self._hook, HC_ACTION, up_message, up_lparam)
 
     def _hook_proc(self, n_code: int, w_param: int, l_param: int) -> int:
         if n_code == HC_ACTION:
@@ -177,12 +254,15 @@ class CapsLockHook:
             if w_param in DOWN_MESSAGES or w_param in UP_MESSAGES:
                 try:
                     if data.vkCode == VK_CAPITAL:
-                        action = self._handle_caps(w_param, data)
-                        if action == "swallow":
-                            return 1
-                        if action == "replay":
-                            self._replay_caps_tap(w_param, l_param)
-                            return 1
+                        # 注入事件（我们自己回放出来的）必须放行：
+                        # 否则回放进去的按键会被同一个钩子再吞一次，等于没按。
+                        if not (data.flags & LLKHF_INJECTED):
+                            action = self._handle_caps(w_param, data)
+                            if action == "swallow":
+                                return 1
+                            if action == "replay":
+                                self._replay_caps_tap(w_param, l_param)
+                                return 1
                     # Ctrl/Shift/Alt/C/V 等一律放行，绝不吞键。
                 except Exception as exc:
                     log("hook_event_error", error=repr(exc))
@@ -270,6 +350,47 @@ class KBDLLHOOKSTRUCT(ctypes.Structure):
     _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD),
                 ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
                 ("dwExtraInfo", ctypes.c_size_t)]
+
+
+# ── SendInput：短按 CapsLock 时注入一次完整的「按下+释放」 ──────────────────
+# 坑（x64）：INPUT 必须是 40 字节。联合体里一定要放 MOUSEINPUT（它是最大的成员），
+# 只放 KEYBDINPUT 的话结构体只有 32 字节，SendInput 会直接失败，一个键都打不进去。
+# 联合体按最大成员对齐，所以放 MOUSEINPUT 后 sizeof(INPUT) 正好是 40。
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD),
+                ("wParamH", wintypes.WORD)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+
+# x64 必须是 40 字节、x86 是 28 字节。写错尺寸 SendInput 会静默失败，
+# 所以这里直接按指针宽度断言一次，错了就立刻暴露而不是等到用户发现按键没反应。
+EXPECTED_INPUT_SIZE = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+if ctypes.sizeof(INPUT) != EXPECTED_INPUT_SIZE:  # pragma: no cover - 只在异常架构上触发
+    log("input_struct_size_unexpected", size=ctypes.sizeof(INPUT),
+        expected=EXPECTED_INPUT_SIZE)
 
 
 def parse_line(line: bytes):

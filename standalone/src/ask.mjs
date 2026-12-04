@@ -74,18 +74,45 @@ export class AskService extends EventEmitter {
           // 不是模型不支持看图，是我们压根没把图发出去。
           // 用 fgMeta()（Python ctypes，约 200ms）而不是 meta()（PowerShell，1.4 秒）：
           // 这一步在关键路径上，省下的就是用户等的时间。
-          const meta = await (this.capture.fgMeta ? this.capture.fgMeta() : this.capture.meta());
-          if (meta.isOwnProcess) {
-            // 焦点在助理自己身上（用户刚点过小窗）：不报错，退回纯文字回答。
-            this.emit('notice', '当前焦点在助理窗口，已按纯文字回答');
-          } else {
-            try {
-              shot = await this.capture.allowedCapture({ hwnd: meta.hwnd, rect: meta.rect });
-            } catch (e) {
-              // 截图失败不该让整次问答失败：退回纯文字，模型仍能回答。
-              this.log?.warn('capture', 'ask_capture_failed', { mode, error: e.message });
-              this.emit('notice', '未能获取当前画面，已按纯文字回答');
+          let meta = null;
+          try {
+            meta = await (this.capture.fgMeta ? this.capture.fgMeta() : this.capture.meta());
+          } catch (e) {
+            this.log?.warn('capture', 'ask_fg_failed', { mode, error: e.message });
+          }
+          if (meta && meta.isOwnProcess) {
+            // 前台是助理自己的窗口（设置页启动就弹出并抢焦点、小窗被点了一下）：
+            // 这里以前直接放弃，于是模型收到纯文字，只能回答「我看不到你的屏幕」，
+            // 而且连一句提示都没有——用户完全不知道发生了什么。
+            // 退到「最近一次用过的外部窗口」去补拍，绝大多数情况能救回来。
+            const fallback = this.capture.lastForeignMeta?.();
+            if (fallback && !fallback.isOwnProcess && fallback.rect?.width) {
+              try {
+                // 目标可能已经退到后台，不能再断言「它还在前台」——
+                // 前台现在是助理自己，断言必然失败，画面就永远拿不到。
+                shot = await this.capture.prefetchForeground(fallback, { requireForeground: false });
+                if (shot) this.emit('notice', '当前焦点在助理窗口，已改用最近使用的窗口画面');
+              } catch (e) {
+                this.log?.warn('capture', 'ask_capture_failed', { mode, error: e.message });
+                shot = null;
+              }
             }
+            if (!shot) this.emit('notice', '当前焦点在助理窗口，已按纯文字回答');
+          } else if (meta) {
+            try {
+              // 这里刻意不做「前台是否还是它」的断言（allowedCapture 会断言）：
+              // 从按键到截图之间隔了将近一秒，中间冒出个提示气泡、窗口轻微移动
+              // 都足以让断言失败，结果是「明明有画面，却一个字都没发给模型」。
+              // 截图是按句柄直接抓那个窗口的，抓到的就是用户当时在看的东西；
+              // 画面旧一点，远好过完全没有画面。
+              shot = await this.capture.prefetchForeground(meta, { requireForeground: false });
+            } catch (e) {
+              this.log?.warn('capture', 'ask_capture_failed', { mode, error: e.message });
+              shot = null;
+            }
+            if (!shot) this.emit('notice', '未能获取当前画面，已按纯文字回答');
+          } else {
+            this.emit('notice', '未能获取当前画面，已按纯文字回答');
           }
         }
       }

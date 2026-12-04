@@ -29,11 +29,17 @@ export class CaptureService {
    * win-meta.ps1 要 1.4 秒以上（UIAutomation + CIM 祖先遍历），
    * 抢焦点这种关键路径上等不起，这里走 Python ctypes（约 200ms），
    * 没有 Python 时退回同样跳过重活的 win-fg.ps1（约 700ms）。
+   *
+   * 会把自己的进程 id 传给 fg_query.py，让它顺带报一个
+   * 「Z 序里最近的外部窗口」：助理自己的窗口抢到焦点之后，
+   * 只有它能救回「用户真正在看的那一个窗口」。
    */
   async fgMeta() {
     if (this.python) {
       try {
-        const { stdout } = await run(this.python, [path.join(this.root, 'runtime', 'fg_query.py')], { windowsHide: true, timeout: 8000, maxBuffer: 1024 * 1024 });
+        const args = [path.join(this.root, 'runtime', 'fg_query.py')];
+        if (this.ownPid) args.push(String(this.ownPid));
+        const { stdout } = await run(this.python, args, { windowsHide: true, timeout: 8000, maxBuffer: 1024 * 1024 });
         const m = JSON.parse(stdout.replace(/^\uFEFF/, '').trim());
         if (m && m.ok !== false && Number.isSafeInteger(Number(m.hwnd))) return this._normalizeFg(m);
       } catch (e) { this.log?.warn('capture', 'fg_query_failed', { error: e.message }); }
@@ -42,14 +48,51 @@ export class CaptureService {
     if (!m || !Number.isSafeInteger(Number(m.hwnd))) throw new CaptureError('capture-unavailable', '无法获取前台窗口');
     return this._normalizeFg(m);
   }
+  /**
+   * 这个前台窗口是不是助理自己的？
+   *
+   * 实测（Electron 33）：BrowserWindow 的原生 HWND 归属【主进程】，
+   * 渲染进程只是把合成好的帧发给主进程。所以 pid === 主进程 pid 就够了，
+   * 但这里再叠一层原生句柄比对，防止个别版本把窗口挂到别的进程上。
+   */
+  _isOwnWindow(m) {
+    if (Number(m.pid) === Number(this.ownPid)) return true;
+    const BrowserWindow = this.electron?.BrowserWindow;
+    if (!BrowserWindow) return false;
+    try {
+      for (const w of BrowserWindow.getAllWindows()) {
+        if (!w || w.isDestroyed()) continue;
+        try {
+          const handle = w.getNativeWindowHandle?.();
+          if (handle && handle.length) {
+            const hwnd = Number(handle.length >= 8 ? handle.readBigUInt64LE(0) : handle.readUInt32LE(0));
+            if (hwnd && hwnd === Number(m.hwnd)) return true;
+          }
+          const osPid = w.webContents?.getOSProcessId?.();
+          if (osPid && Number(osPid) === Number(m.pid)) return true;
+        } catch { /* 单个窗口取不到就跳过 */ }
+      }
+    } catch { /* ignore */ }
+    return false;
+  }
   _normalizeFg(m) {
     m.hwnd = Number(m.hwnd); m.pid = Number(m.pid);
     m.rect = { x: Number(m.rect?.x || 0), y: Number(m.rect?.y || 0), width: Number(m.rect?.width || 0), height: Number(m.rect?.height || 0) };
     m.minimized = !!m.minimized;
-    m.isOwnProcess = m.pid === this.ownPid;
+    m.isOwnProcess = this._isOwnWindow(m);
     // 记住最近一次「不是自己」的前台窗口：小窗抢焦点之后，
     // 还能退回到这个窗口去补拍画面。
     if (!m.isOwnProcess) this._lastForeignMeta = { ...m };
+    // 前台被助理自己占了也不丢线索：fg_query 会顺带报一个
+    // 「Z 序里最近的外部窗口」，那才是用户真正在看的那个。
+    if (m.recent && Number.isSafeInteger(Number(m.recent.hwnd))) {
+      const r = m.recent;
+      this._lastForeignMeta = {
+        hwnd: Number(r.hwnd), pid: Number(r.pid), title: String(r.title || ''),
+        rect: { x: Number(r.rect?.x || 0), y: Number(r.rect?.y || 0), width: Number(r.rect?.width || 0), height: Number(r.rect?.height || 0) },
+        minimized: !!r.minimized, isOwnProcess: false,
+      };
+    }
     return m;
   }
   lastForeignMeta() { return this._lastForeignMeta || null; }
@@ -96,14 +139,19 @@ export class CaptureService {
     return image;
   }
   /**
-   * 抢焦点之前先把当前前台窗口画面抓下来。
+   * 抢焦点之前先把目标窗口画面抓下来。
    * 小窗一旦拿到焦点，前台窗口就变成它自己，事后再查就只剩自己。
+   *
+   * requireForeground=false 时不校验「目标是否还在前台」：
+   * 补救路径上目标可能是已经退到后台的那个窗口，这时候再用
+   * assertForeground 断言必然失败（前台已经是助理自己了），
+   * 于是永远拿不到画面——这正是「语音问答看不到屏幕」的第二层原因。
    */
-  async prefetchForeground(meta = null) {
+  async prefetchForeground(meta = null, { requireForeground = true } = {}) {
     const m = meta || await this.fgMeta();
     if (!m || m.isOwnProcess || m.minimized) return null;
-    if (!m.rect.width || !m.rect.height) return null;
-    await this.assertForeground(m.hwnd, m.rect);
+    if (!m.rect?.width || !m.rect?.height) return null;
+    if (requireForeground) await this.assertForeground(m.hwnd, m.rect);
     let image;
     try { image = await this.capture(m.hwnd); }
     catch (primaryError) {

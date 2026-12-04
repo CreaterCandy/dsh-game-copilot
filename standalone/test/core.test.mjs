@@ -12,6 +12,7 @@ import { LlmClient, LlmError, SseTextReader } from '../src/llm.mjs';
 import { AutoSpeaker } from '../src/auto.mjs';
 import { AskService, SentenceSplitter } from '../src/ask.mjs';
 import { BubbleState } from '../src/bubble.mjs';
+import { CaptureService } from '../src/capture.mjs';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'gpc-test-'));
 test('配置深合并与校验', () => {
@@ -175,16 +176,91 @@ test('助手设定（persona）必须真的发给模型', async () => {
 test('语音提问也要带截图，否则模型只会说看不到屏幕', async () => {
   const cfg = structuredClone(DEFAULTS);
   cfg.api.vision = true;
-  let received = null;
+  let received = null, opts = null;
   const llm = { chat: async ({ image }) => { received = image; return { text: '看到了', usage: {} }; } };
   const capture = {
     fgMeta: async () => ({ isOwnProcess: false, hwnd: 42, rect: null }),
-    allowedCapture: async () => ({ dataUrl: 'data:image/jpeg;base64,AAA', bytes: 3 }),
+    prefetchForeground: async (_meta, o) => { opts = o; return { dataUrl: 'data:image/jpeg;base64,AAA', bytes: 3 }; },
   };
   const service = new AskService({ llm, capture, getConfig: () => cfg, getText: async () => '', logger: null });
   await service.submit({ mode: 'voice', text: '我现在在干嘛' });
   assert.ok(received, '语音提问必须带图');
   assert.equal(received.bytes, 3);
+  // 不做「前台是否还是它」的断言：按键到截图之间会冒出提示气泡，
+  // 断言一失败就是「明明有画面却一个字都没发给模型」。
+  assert.equal(opts.requireForeground, false);
+});
+
+test('语音提问：主进程已经抓好画面时，直接用，不再现查前台', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  cfg.api.vision = true;
+  let fgCalls = 0, received = null;
+  const llm = { chat: async ({ image }) => { received = image; return { text: '看到了', usage: {} }; } };
+  const capture = {
+    fgMeta: async () => { fgCalls++; return { isOwnProcess: false, hwnd: 1, rect: null }; },
+    lastForeignMeta: () => null,
+  };
+  const service = new AskService({ llm, capture, getConfig: () => cfg, getText: async () => '', logger: null });
+  const shot = { dataUrl: 'data:image/jpeg;base64,AAA', bytes: 7 };
+  await service.submit({ mode: 'voice', text: '看看屏幕', image: shot });
+  assert.equal(received, shot);
+  assert.equal(fgCalls, 0, '已经有画面就不该再查一次前台');
+});
+
+test('语音提问：前台是助理自己时，退到最近使用的外部窗口补拍', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  cfg.api.vision = true;
+  let received = null, prefetchArgs = null;
+  const llm = { chat: async ({ image }) => { received = image; return { text: '看到了', usage: {} }; } };
+  const fallback = { hwnd: 99, pid: 1234, rect: { x: 0, y: 0, width: 800, height: 600 }, isOwnProcess: false };
+  const capture = {
+    fgMeta: async () => ({ isOwnProcess: true, hwnd: 5, pid: 7, rect: { x: 0, y: 0, width: 100, height: 100 } }),
+    lastForeignMeta: () => fallback,
+    prefetchForeground: async (meta, opts) => { prefetchArgs = { meta, opts }; return { dataUrl: 'data:image/jpeg;base64,BBB', bytes: 9 }; },
+  };
+  const service = new AskService({ llm, capture, getConfig: () => cfg, getText: async () => '', logger: null });
+  const notices = [];
+  service.on('notice', m => notices.push(m));
+  await service.submit({ mode: 'voice', text: '看看屏幕' });
+  assert.ok(received, '前台是助理自己也必须带图');
+  assert.equal(received.bytes, 9);
+  assert.equal(prefetchArgs.meta, fallback);
+  // 目标已经退到后台，不能再断言「它还在前台」，否则必然失败拿不到画面
+  assert.equal(prefetchArgs.opts.requireForeground, false);
+  assert.ok(notices.some(m => m.includes('最近使用的窗口')));
+});
+
+test('语音提问：既没有预取图也没有外部窗口时，明确提示降级为纯文字', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  cfg.api.vision = true;
+  let received = 'unset';
+  const llm = { chat: async ({ image }) => { received = image; return { text: '好的', usage: {} }; } };
+  const capture = {
+    fgMeta: async () => ({ isOwnProcess: true, hwnd: 5, pid: 7, rect: { x: 0, y: 0, width: 100, height: 100 } }),
+    lastForeignMeta: () => null,
+  };
+  const service = new AskService({ llm, capture, getConfig: () => cfg, getText: async () => '', logger: null });
+  const notices = [];
+  service.on('notice', m => notices.push(m));
+  await service.submit({ mode: 'voice', text: '看看屏幕' });
+  assert.equal(received, null, '没有画面时不能编一张图出来');
+  assert.ok(notices.some(m => m.includes('纯文字')), '降级必须有提示，否则用户只看到模型说看不到屏幕');
+});
+
+test('前台窗口记录：助理自己的窗口不算外部窗口，但 Z 序里的最近外部窗口要记住', () => {
+  const cap = new CaptureService({ ownPid: 100 });
+  cap._normalizeFg({ hwnd: 1, pid: 100, rect: { x: 0, y: 0, width: 300, height: 300 }, title: '设置' });
+  assert.equal(cap.lastForeignMeta(), null, '前台是自己时不该把外部窗口清掉');
+  cap._normalizeFg({ hwnd: 2, pid: 200, rect: { x: 0, y: 0, width: 800, height: 600 }, title: '游戏' });
+  assert.equal(cap.lastForeignMeta().hwnd, 2);
+  // 前台被助理自己占了，但 Z 序里还留着外部窗口：要记住它
+  cap._normalizeFg({
+    hwnd: 3, pid: 100, rect: { x: 0, y: 0, width: 300, height: 300 }, title: '设置',
+    recent: { hwnd: 4, pid: 200, rect: { x: 10, y: 20, width: 1024, height: 768 }, title: '游戏' },
+  });
+  assert.equal(cap.lastForeignMeta().hwnd, 4);
+  assert.equal(cap.lastForeignMeta().pid, 200);
+  assert.equal(cap.lastForeignMeta().rect.width, 1024);
 });
 
 test('端点不支持流式时退回一次性解析，并仍然产出语音', async () => {
