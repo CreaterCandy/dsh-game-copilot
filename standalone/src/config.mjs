@@ -12,7 +12,7 @@ export function overlaySizeForWidth(width) {
 
 export const DEFAULTS = {
   schemaVersion: 1,
-  api: { baseURL: 'https://api.openai.com/v1', model: 'gpt-4o-mini', vision: true, maxTokens: 512, timeoutSec: 60, imageFormat: 'image_url', keyEncrypted: '' },
+  api: { baseURL: 'https://api.openai.com/v1', model: 'gpt-4o-mini', vision: true, captureScope: 'screen', maxTokens: 512, timeoutSec: 60, imageFormat: 'image_url', keyEncrypted: '' },
   persona: '你是《幸福工厂》的游戏助手。回答简短、直接、用中文。',
   hotkeys: { clipboardAsk: 'alt+v', typeAsk: 'alt+x', toggleOverlay: 'ctrl+alt+h' },
   voice: { enabled: true, backend: 'auto', voice: 'Xiaoxiao', rate: 1.0, asrModel: 'small', maxRecordSec: 60, inputDevice: '' },
@@ -62,6 +62,7 @@ export function validateConfig(input) {
   if (!finite(c.api.timeoutSec, 5, 300)) errors.push('timeoutSec 越界');
   if (!['image_url', 'image'].includes(c.api.imageFormat)) errors.push('imageFormat 无效');
   if (typeof c.api.vision !== 'boolean') errors.push('vision 必须为布尔值');
+  if (!['screen', 'window'].includes(c.api.captureScope)) errors.push('captureScope 无效');
   if (!str(c.api.keyEncrypted, 100000)) errors.push('keyEncrypted 无效');
   if (!str(c.persona, 10000)) errors.push('persona 过长');
   for (const k of ['clipboardAsk', 'typeAsk', 'toggleOverlay']) if (!str(c.hotkeys[k], 100)) errors.push(`热键 ${k} 无效`);

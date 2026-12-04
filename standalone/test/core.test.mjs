@@ -21,6 +21,9 @@ test('配置深合并与校验', () => {
   assert.equal(c.api.model, 'x'); assert.equal(c.api.timeoutSec, 60);
   assert.equal(validateConfig({ auto: { intervalSec: 1 } }).ok, false);
   assert.equal(validateConfig({ voice: { rate: 1.3 } }).ok, false);
+  assert.equal(DEFAULTS.api.captureScope, 'screen', '默认应抓整屏（老大 12-04 选的范围）');
+  assert.equal(validateConfig({ api: { captureScope: 'window' } }).ok, true, '窗口模式仍可选');
+  assert.equal(validateConfig({ api: { captureScope: 'bogus' } }).ok, false, '非法范围须拦截');
 });
 test('配置原子保存、备份和损坏恢复', () => {
   const dir=tmp(), file=path.join(dir,'config.json');
@@ -176,6 +179,7 @@ test('助手设定（persona）必须真的发给模型', async () => {
 test('语音提问也要带截图，否则模型只会说看不到屏幕', async () => {
   const cfg = structuredClone(DEFAULTS);
   cfg.api.vision = true;
+  cfg.api.captureScope = 'window';  // 本例测窗口模式；整屏模式另有专门用例
   let received = null, opts = null;
   const llm = { chat: async ({ image }) => { received = image; return { text: '看到了', usage: {} }; } };
   const capture = {
@@ -189,6 +193,24 @@ test('语音提问也要带截图，否则模型只会说看不到屏幕', async
   // 不做「前台是否还是它」的断言：按键到截图之间会冒出提示气泡，
   // 断言一失败就是「明明有画面却一个字都没发给模型」。
   assert.equal(opts.requireForeground, false);
+});
+
+test('整屏模式：不查前台、不挑窗口，直接抓整屏（能看到多个窗口）', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  cfg.api.vision = true;
+  cfg.api.captureScope = 'screen';
+  let received = null, fgCalls = 0, screenCalls = 0;
+  const llm = { chat: async ({ image }) => { received = image; return { text: '看到了', usage: {} }; } };
+  const capture = {
+    fgMeta: async () => { fgCalls++; return { isOwnProcess: false, hwnd: 42, rect: null }; },
+    screenShot: async () => { screenCalls++; return { dataUrl: 'data:image/jpeg;base64,SCREEN', bytes: 77 }; },
+  };
+  const service = new AskService({ llm, capture, getConfig: () => cfg, getText: async () => '', logger: null });
+  await service.submit({ mode: 'voice', text: '屏幕上都有什么' });
+  assert.ok(received, '整屏模式必须带图');
+  assert.equal(received.bytes, 77);
+  assert.equal(screenCalls, 1, '应抓一次整屏');
+  assert.equal(fgCalls, 0, '整屏模式不该再去查前台窗口');
 });
 
 test('语音提问：主进程已经抓好画面时，直接用，不再现查前台', async () => {
@@ -210,6 +232,7 @@ test('语音提问：主进程已经抓好画面时，直接用，不再现查�
 test('语音提问：前台是助理自己时，退到最近使用的外部窗口补拍', async () => {
   const cfg = structuredClone(DEFAULTS);
   cfg.api.vision = true;
+  cfg.api.captureScope = 'window';  // 本例测窗口模式的兜底；整屏模式根本不查前台
   let received = null, prefetchArgs = null;
   const llm = { chat: async ({ image }) => { received = image; return { text: '看到了', usage: {} }; } };
   const fallback = { hwnd: 99, pid: 1234, rect: { x: 0, y: 0, width: 800, height: 600 }, isOwnProcess: false };

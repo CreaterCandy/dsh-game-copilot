@@ -64,7 +64,16 @@ export class AskService extends EventEmitter {
       if (mode !== 'auto' && !prompt) throw new Error('请输入问题');
       let shot = image;
       if (!shot && cfg.api.vision && mode !== 'auto') {
-        if (mode === 'type') {
+        if (cfg.api.captureScope === 'screen') {
+          // 整屏模式：不挑窗口、不查前台，屏幕上同时开着的几个窗口都能看到。
+          // 这是老大 12-04 选的范围（原「只抓前台窗口」会漏掉非激活的窗口）。
+          try {
+            shot = await this.capture.screenShot();
+          } catch (e) {
+            this.log?.warn('capture', 'screen_shot_failed', { mode, error: e.message });
+            this.emit('notice', '未能获取当前屏幕，已按纯文字回答');
+          }
+        } else if (mode === 'type') {
           // 打字提问时焦点已经在小窗上，事后再抓前台只能抓到自己。
           // 画面由主进程在抢焦点之前预取，这里拿不到就退回纯文字回答。
           this.emit('notice', '未能获取当前画面，已按纯文字回答');

@@ -162,6 +162,44 @@ export class CaptureService {
     this.log?.info('capture', 'prefetched', { width: image.width, height: image.height, bytes: image.bytes.length, hash: image.hash });
     return image;
   }
+  /**
+   * 抓主显示器整屏（老大 12-04 选的范围）。
+   *
+   * 和「抓前台单个窗口」的本质区别：整屏不挑窗口、不查前台，
+   * 屏幕上同时开着几个窗口就都能看到（命令行 + 设置页 + 游戏）。
+   * 助理自己的窗口要临时藏掉，否则截图里全是设置页/小窗自己。
+   * 打字提问时小窗输入框正在收键盘，用「临时全透明」代替 hide() 保住焦点。
+   */
+  async screenShot({ keepFocus = false } = {}) {
+    const { desktopCapturer, screen, nativeImage, BrowserWindow } = this.electron || {};
+    if (!desktopCapturer || !screen || !nativeImage) throw new CaptureError('capture-unavailable', '整屏捕获需要 Electron 桌面环境');
+    const ownWindows = BrowserWindow ? BrowserWindow.getAllWindows().filter(w => !w.isDestroyed()) : [];
+    const visibility = ownWindows.map(w => w.isVisible());
+    const dim = keepFocus
+      ? (w) => { try { w.setOpacity(0); } catch { /* 不支持就当没隐藏 */ } }
+      : (w) => { try { w.hide(); } catch { /* ignore */ } };
+    const restore = keepFocus
+      ? (w, i) => { if (visibility[i] && !w.isDestroyed()) { try { w.setOpacity(1); } catch { /* ignore */ } } }
+      : (w, i) => { if (visibility[i] && !w.isDestroyed()) w.show(); };
+    ownWindows.forEach(dim);
+    try {
+      await new Promise(r => setTimeout(r, keepFocus ? 140 : 80));
+      const d = screen.getPrimaryDisplay();
+      const scale = d.scaleFactor || 1;
+      const physical = { width: Math.round(d.bounds.width * scale), height: Math.round(d.bounds.height * scale) };
+      const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: physical, fetchWindowIcons: false });
+      const source = sources.find(s => s.display_id === String(d.id)) || sources[0];
+      if (!source?.thumbnail?.toPNG) throw new CaptureError('capture-unavailable', '屏幕捕获不可用');
+      const full = nativeImage.createFromBuffer(source.thumbnail.toPNG());
+      if (Math.abs(full.getSize().width - physical.width) > 1 || Math.abs(full.getSize().height - physical.height) > 1) throw new CaptureError('capture-unavailable', '截图物理分辨率不匹配，拒绝猜测裁剪');
+      const shot = full.resize({ width: Math.min(1280, physical.width), quality: 'good' });
+      const bytes = shot.toJPEG(80);
+      if (!bytes.length) throw new CaptureError('capture-unavailable', '整屏截图为空');
+      const image = { bytes, width: shot.getSize().width, height: shot.getSize().height, dataUrl: `data:image/jpeg;base64,${bytes.toString('base64')}`, hash: crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 16) };
+      this.log?.info('capture', 'captured_screen', { width: image.width, height: image.height, bytes: image.bytes.length, hash: image.hash });
+      return image;
+    } finally { ownWindows.forEach((w, i) => restore(w, i)); }
+  }
   async fallback(hwnd, rect, { keepFocus = false } = {}) {
     const { desktopCapturer, screen, nativeImage, BrowserWindow } = this.electron;
     const ownWindows = BrowserWindow ? BrowserWindow.getAllWindows().filter(w => !w.isDestroyed()) : [];

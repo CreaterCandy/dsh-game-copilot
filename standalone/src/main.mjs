@@ -132,9 +132,13 @@ async function openTypeAsk() {
 }
 function startTypeShot(meta) {
   const seq = ++typeShotSeq;
-  // requireForeground:false：目标窗口此刻可能已经不是前台了（小窗刚抢过焦点），
+  // 整屏模式：不挑窗口、不查前台，屏幕上有几个窗口就都能看到。
+  // 窗口模式：按句柄预取目标窗口。requireForeground:false 是因为小窗刚抢过焦点，
   // 再断言「它还在前台」必然失败，画面就永远拿不到。
-  typeShotTask = capture.prefetchForeground(meta, { requireForeground: false })
+  const task = config.api.captureScope === 'screen'
+    ? capture.screenShot({ keepFocus: true })
+    : capture.prefetchForeground(meta, { requireForeground: false });
+  typeShotTask = task
     .then(img => { if (seq === typeShotSeq) typeShotImage = img; return img; })
     .catch(e => { logger.warn('capture', 'type_prefetch_failed', { error: e.message }); if (seq === typeShotSeq) typeShotImage = null; return null; });
 }
@@ -157,6 +161,7 @@ let voiceShotTask = null, voiceShotImage = null, voiceShotSeq = 0;
 function startVoiceShot() {
   const seq = ++voiceShotSeq;
   voiceShotTask = (async () => {
+    if (config.api.captureScope === 'screen') return capture.screenShot({ keepFocus: true });
     const meta = await capture.fgMeta().catch(e => { logger.warn('capture', 'voice_fg_failed', { error: e.message }); return null; });
     if (!meta) return null;
     const target = (!meta.isOwnProcess) ? meta : capture.lastForeignMeta();
