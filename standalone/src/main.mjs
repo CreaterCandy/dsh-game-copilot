@@ -217,6 +217,7 @@ let ipcGuard=null;
 function createSettingsWindow() {
   const common={ contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true };
   settingsWindow=new BrowserWindow({width:820,height:900,minWidth:640,minHeight:600,show:false,title:'Game Pet Copilot 设置',backgroundColor:'#f3f6fa',webPreferences:{...common,preload:path.join(root,'ui','settings-preload.cjs')}});
+  settingsWindow.__kind='settings';
   settingsWindow.setMenuBarVisibility(false);
   const win=settingsWindow;
   win.once('ready-to-show',()=>{ if(!win.isDestroyed()) win.show(); });
@@ -238,6 +239,9 @@ function configureWindows() {
   createSettingsWindow();
   const saved=state.state.overlay;
   overlayWindow=new BrowserWindow({width:config.overlay.width,height:config.overlay.height,x:Number.isFinite(saved.x)?saved.x:undefined,y:Number.isFinite(saved.y)?saved.y:undefined,transparent:true,frame:false,resizable:false,alwaysOnTop:true,skipTaskbar:true,show:saved.visible!==false,webPreferences:{...common,preload:path.join(root,'ui','overlay','preload.cjs')}});
+  // 截图时要区分「常驻小窗」和「设置窗口」：小窗只能设透明，不能 hide()
+  // （hide/show 会让任务栏图标闪一下，自动发言每轮都要截屏，于是闪得有节奏）。
+  overlayWindow.__kind='overlay';
   overlayWindow.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true});
   overlayWindow.setFocusable(false);
   setOverlayMousePassthrough(true);

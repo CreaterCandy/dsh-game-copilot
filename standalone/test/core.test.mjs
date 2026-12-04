@@ -445,3 +445,34 @@ test('静默暗号容忍模型的小修饰（代码块/句号/单层方括号）
     assert.equal(isPass(t), false, `不该误判为静默：${JSON.stringify(t)}`);
   }
 });
+
+test('整屏截图对常驻小窗只设透明，绝不 hide/show（否则任务栏图标会闪）', async () => {
+  // 复现的老问题：每次自动发言截屏都把桌宠 hide() 再 show()，
+  // Windows 把这次可见性变化当成「应用有动静」，任务栏图标闪一下。
+  // 自动发言每轮都截屏，于是闪得有节奏，看起来像有新消息。
+  const calls = [];
+  const mkWin = (kind, visible) => ({
+    __kind: kind, isDestroyed: () => false, isVisible: () => visible,
+    setOpacity: v => calls.push(`${kind}:opacity=${v}`),
+    hide: () => calls.push(`${kind}:hide`),
+    show: () => calls.push(`${kind}:show`),
+  });
+  const overlay = mkWin('overlay', true);
+  const settings = mkWin('settings', true);
+  const bitmap = { getSize: () => ({ width: 10, height: 10 }), toJPEG: () => Buffer.from('jpeg'), resize: () => bitmap };
+  const electron = {
+    BrowserWindow: { getAllWindows: () => [overlay, settings] },
+    screen: { getPrimaryDisplay: () => ({ id: 1, bounds: { width: 10, height: 10 }, scaleFactor: 1 }) },
+    desktopCapturer: { getSources: async () => [{ display_id: '1', thumbnail: { toPNG: () => Buffer.from('png') } }] },
+    nativeImage: { createFromBuffer: () => bitmap },
+  };
+  const cap = new CaptureService({ ownPid: 1, root: '.', electron, logger: null });
+  const shot = await cap.screenShot();
+  assert.ok(shot.bytes.length > 0, '截图本身必须成功');
+  assert.ok(!calls.includes('overlay:hide'), '常驻小窗不能被 hide');
+  assert.ok(calls.includes('overlay:opacity=0'), '常驻小窗应该用透明藏起来');
+  assert.ok(calls.includes('overlay:opacity=1'), '截完必须恢复不透明');
+  // 设置窗口偶尔打开，隐藏一次无所谓
+  assert.ok(calls.includes('settings:hide'), '设置窗口可以用 hide');
+  assert.ok(calls.includes('settings:show'), '设置窗口截完要显示回来');
+});

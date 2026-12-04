@@ -175,15 +175,36 @@ export class CaptureService {
     if (!desktopCapturer || !screen || !nativeImage) throw new CaptureError('capture-unavailable', '整屏捕获需要 Electron 桌面环境');
     const ownWindows = BrowserWindow ? BrowserWindow.getAllWindows().filter(w => !w.isDestroyed()) : [];
     const visibility = ownWindows.map(w => w.isVisible());
-    const dim = keepFocus
-      ? (w) => { try { w.setOpacity(0); } catch { /* 不支持就当没隐藏 */ } }
-      : (w) => { try { w.hide(); } catch { /* ignore */ } };
-    const restore = keepFocus
-      ? (w, i) => { if (visibility[i] && !w.isDestroyed()) { try { w.setOpacity(1); } catch { /* ignore */ } } }
-      : (w, i) => { if (visibility[i] && !w.isDestroyed()) w.show(); };
+    // 藏窗口这件事本身就带副作用，分两种做法：
+    //
+    //  · 常驻小窗（桌宠）必须用「全透明」。它一直显示在桌面上，一旦 hide()
+    //    再 show()，Windows 会把这次可见性变化当成「应用有动静」——
+    //    任务栏图标闪一下，用户看到的就是「过一会儿闪一下，像有新消息」。
+    //    这是自动发言每轮截屏时都会发生的事，所以闪得有节奏。
+    //    setOpacity 不改变可见性、不碰焦点，DWM 也不会报火灾。
+    //
+    //  · 设置窗口是用户偶尔打开的，hide() 一下无所谓；它没有常驻的视觉存在，
+    //    也不会因为隐藏而让人以为出了什么事。
+    const dimByOpacity = w => {
+      try { w.setOpacity(0); return true; } catch { return false; }
+    };
+    const dims = [];
+    const dim = w => {
+      if (keepFocus || w.__kind === 'overlay') { if (dimByOpacity(w)) { dims.push('opacity'); return; } }
+      try { w.hide(); w.__dimmedByHide = true; dims.push('hide'); } catch { /* ignore */ }
+    };
+    const restore = (w, i) => {
+      if (w.isDestroyed()) return;
+      try { w.setOpacity(1); } catch { /* ignore */ }
+      if (w.__dimmedByHide) {
+        delete w.__dimmedByHide;
+        if (visibility[i]) w.show();
+      }
+    };
     ownWindows.forEach(dim);
     try {
-      await new Promise(r => setTimeout(r, keepFocus ? 140 : 80));
+      // 透明是逐帧合成的，给 DWM 多留一点时间；80ms 在某些机器上会截到半透明残影。
+      await new Promise(r => setTimeout(r, keepFocus ? 140 : 100));
       const d = screen.getPrimaryDisplay();
       const scale = d.scaleFactor || 1;
       const physical = { width: Math.round(d.bounds.width * scale), height: Math.round(d.bounds.height * scale) };
@@ -196,7 +217,7 @@ export class CaptureService {
       const bytes = shot.toJPEG(80);
       if (!bytes.length) throw new CaptureError('capture-unavailable', '整屏截图为空');
       const image = { bytes, width: shot.getSize().width, height: shot.getSize().height, dataUrl: `data:image/jpeg;base64,${bytes.toString('base64')}`, hash: crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 16) };
-      this.log?.info('capture', 'captured_screen', { width: image.width, height: image.height, bytes: image.bytes.length, hash: image.hash });
+      this.log?.info('capture', 'captured_screen', { width: image.width, height: image.height, bytes: image.bytes.length, hash: image.hash, dim: dims.join(',') || 'none' });
       return image;
     } finally { ownWindows.forEach((w, i) => restore(w, i)); }
   }
