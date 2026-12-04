@@ -15,22 +15,37 @@ const validators = {
   'logs:get': p => p === undefined || (isObj(p) && Number.isInteger(p.tail) && p.tail > 0 && p.tail <= 1000),
 };
 
-export function registerIpc({ ipcMain, settingsWindow, overlayWindow, settingsFile, overlayFile, handlers, logger }) {
-  const expected = new Map([[settingsWindow.webContents, pathToFileURL(settingsFile).href], [overlayWindow.webContents, pathToFileURL(overlayFile).href]]);
+export function registerIpc({ ipcMain, getSettingsWindow, getOverlayWindow, settingsFile, overlayFile, handlers, logger }) {
+  const settingsUrl = pathToFileURL(settingsFile).href;
+  const overlayUrl = pathToFileURL(overlayFile).href;
+  // 窗口可能在运行期重建（托盘兜底打开设置），所以每次校验都现取窗口，
+  // 不能像以前那样把 webContents 快照进 Map —— 那样重建后的窗口每一条 IPC
+  // 都会被判「非法来源」，配置页看起来就是点了没反应。
+  const expectedUrlOf = (sender) => {
+    const sw = getSettingsWindow?.(), ow = getOverlayWindow?.();
+    if (sw && !sw.isDestroyed() && sender === sw.webContents) return settingsUrl;
+    if (ow && !ow.isDestroyed() && sender === ow.webContents) return overlayUrl;
+    return null;
+  };
   for (const [channel, handler] of Object.entries(handlers)) {
     ipcMain.handle(channel, async (event, params) => {
-      const expectedUrl = expected.get(event.sender);
+      const expectedUrl = expectedUrlOf(event.sender);
       const frame = event.senderFrame;
       if (!expectedUrl || !frame || frame.url !== expectedUrl) { logger.warn('ipc', 'rejected_sender', { channel }); throw new Error('非法 IPC 来源'); }
-      if (channel === 'app:quit' && event.sender !== settingsWindow.webContents) throw new Error('仅配置窗口可以退出');
+      if (channel === 'app:quit' && event.sender !== getSettingsWindow()?.webContents) throw new Error('仅配置窗口可以退出');
       if (validators[channel] && !validators[channel](params)) throw new Error('IPC 参数无效');
       try { return await handler(params, event); }
       catch (e) { logger.warn('ipc', 'handler_error', { channel, error: e.message }); throw e; }
     });
   }
-  for (const win of [settingsWindow, overlayWindow]) {
+  const protect = (win) => {
+    if (!win || win.isDestroyed()) return;
+    const url = win === getSettingsWindow() ? settingsUrl : overlayUrl;
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    win.webContents.on('will-navigate', (event, url) => { if (url !== expected.get(win.webContents)) event.preventDefault(); });
+    win.webContents.on('will-navigate', (event, target) => { if (target !== url) event.preventDefault(); });
     win.webContents.session.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
-  }
+  };
+  const attach = () => { protect(getSettingsWindow()); protect(getOverlayWindow()); };
+  attach();
+  return { attach };
 }

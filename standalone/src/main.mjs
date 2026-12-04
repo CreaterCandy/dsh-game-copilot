@@ -208,14 +208,29 @@ function saveConfig(patch={}) {
   if(!apiKey&&config.api.keyEncrypted) { try { apiKey=secrets.decrypt(config.api.keyEncrypted); } catch(e) { logger.error('secrets','decrypt_failed',{error:e.message}); } }
   registerHotkeys(); syncVoiceRuntime(); applyOverlaySize(); emitState(); return publicConfig();
 }
-function configureWindows() {
+let ipcGuard=null;
+function createSettingsWindow() {
   const common={ contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true };
   settingsWindow=new BrowserWindow({width:820,height:900,minWidth:640,minHeight:600,show:false,title:'Game Pet Copilot 设置',backgroundColor:'#f3f6fa',webPreferences:{...common,preload:path.join(root,'ui','settings-preload.cjs')}});
   settingsWindow.setMenuBarVisibility(false);
   settingsWindow.once('ready-to-show',()=>settingsWindow.show());
   settingsWindow.loadFile(path.join(root,'ui','settings.html'));
-  settingsWindow.on('closed',()=>{settingsWindow=null;});
-  settingsWindow.webContents.on('render-processgone',()=>settingsWindow?.webContents.reload());
+  // 点 X 时「隐藏」而不是「销毁」。两个原因：
+  //   ① 以前这里只有 closed→settingsWindow=null，托盘的 settingsWindow?.show()
+  //      对 null 静默无操作 —— 用户关过一次设置页后，托盘就再也打不开了；
+  //   ② ipc.mjs 用窗口的 webContents 做 IPC 来源白名单，重建窗口要同步重绑保护。
+  // 真正退出时（quit() 里 shuttingDown=true）才放行关闭。
+  const win=settingsWindow;
+  win.on('close',(e)=>{ if(!shuttingDown){ e.preventDefault(); win.hide(); } });
+  // 只有「当前那个窗口」关闭时才清引用：兜底重建过的情况下，
+  // 旧窗口的 closed 事件迟到时不能把新窗口的引用抹掉。
+  win.on('closed',()=>{ if(settingsWindow===win) settingsWindow=null; });
+  win.webContents.on('render-process-gone',()=>{ if(!win.isDestroyed()) win.webContents.reload(); });
+  ipcGuard?.attach();
+}
+function configureWindows() {
+  const common={ contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true };
+  createSettingsWindow();
   const saved=state.state.overlay;
   overlayWindow=new BrowserWindow({width:config.overlay.width,height:config.overlay.height,x:Number.isFinite(saved.x)?saved.x:undefined,y:Number.isFinite(saved.y)?saved.y:undefined,transparent:true,frame:false,resizable:false,alwaysOnTop:true,skipTaskbar:true,show:saved.visible!==false,webPreferences:{...common,preload:path.join(root,'ui','overlay','preload.cjs')}});
   overlayWindow.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true});
@@ -223,14 +238,23 @@ function configureWindows() {
   setOverlayMousePassthrough(true);
   overlayWindow.loadFile(path.join(root,'ui','overlay','overlay.html'));
   overlayWindow.on('closed',()=>{overlayWindow=null;});
-  overlayWindow.webContents.on('render-processgone',()=>overlayWindow?.webContents.reload());
+  overlayWindow.webContents.on('render-process-gone',()=>{ if(!overlayWindow?.isDestroyed()) overlayWindow?.webContents.reload(); });
+}
+/** 托盘 / 二次启动统一走这里：窗口关过（现在是隐藏）或最小化也能正常打开。 */
+function openSettings() {
+  const wasAlive = !!settingsWindow && !settingsWindow.isDestroyed();
+  if (!wasAlive) createSettingsWindow();
+  if (settingsWindow.isMinimized()) settingsWindow.restore();
+  settingsWindow.show();
+  settingsWindow.focus();
+  logger.info('window','settings_opened',{ via:'tray-or-second-instance', recreated:!wasAlive });
 }
 function makeTray() {
   const icon=nativeImage.createFromDataURL('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=');
   tray=new Tray(icon); tray.setToolTip('Game Pet Copilot');
-  tray.on('click',()=>settingsWindow?.show());
+  tray.on('click',openSettings);
   const menu=()=>[
-    {label:'打开设置',click:()=>settingsWindow?.show()},
+    {label:'打开设置',click:openSettings},
     {label:overlayWindow?.isVisible()?'隐藏小窗':'显示小窗',click:toggleOverlay},
     {label:state.state.autoPausedUntil>Date.now()?'恢复自动发言':'暂停自动发言 15 分钟',click:()=>{state.patch({autoPausedUntil:state.state.autoPausedUntil>Date.now()?0:Date.now()+900000});emitState();}},
     {type:'separator'},{label:'退出',click:quit},
@@ -331,7 +355,7 @@ async function quit() {
 const gotLock=app.requestSingleInstanceLock();
 if(!gotLock) app.quit();
 else {
-  app.on('second-instance',()=>{settingsWindow?.show();settingsWindow?.focus();});
+  app.on('second-instance',openSettings);
   app.whenReady().then(()=>{
     const loaded=new ConfigStore(paths.config,{onWarning:w=>logger.warn('config','load_warning',{message:w})}).load();
     config=loaded.config; state=new StateStore(paths.state);state.load();
@@ -377,7 +401,7 @@ else {
     if(!helpers.available)sendStatus('未检测到 Python 语音环境，文字和看图功能可正常使用');
     else if(!asrModelReady())sendStatus('Python 已就绪，但 ASR 模型未安装；请运行 tools\\fetch-model.ps1，文字和看图不受影响',true);
     logger.info('app','started',{version:app.getVersion(),python:helpers.available});
-    registerIpc({ipcMain,settingsWindow,overlayWindow,settingsFile:path.join(root,'ui','settings.html'),overlayFile:path.join(root,'ui','overlay','overlay.html'),logger,handlers:{
+    ipcGuard=registerIpc({ipcMain,getSettingsWindow:()=>settingsWindow,getOverlayWindow:()=>overlayWindow,settingsFile:path.join(root,'ui','settings.html'),overlayFile:path.join(root,'ui','overlay','overlay.html'),logger,handlers:{
       'config:get':()=>publicConfig(),'config:set':p=>saveConfig(p),'config:test-api':()=>llm.test(),'state:get':()=>({...state.state,...publicConfig(),...bubbleState.snapshot(),lastAnswer,autoPaused:state.state.autoPausedUntil>Date.now(),lastSkipReason:auto.lastReason,sessionAutoRequests:state.state.sessionAutoRequests,pythonAvailable:helpers.available,asrModelReady:asrModelReady(),helpers:{system:helpers.system?.health||'disabled',voice:helpers.voice?.health||'stopped'}}),
       'ask:submit':async p=>{
         if(p.mode==='type'&&p.withImage!==false){
