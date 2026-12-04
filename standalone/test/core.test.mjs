@@ -476,3 +476,15 @@ test('整屏截图对常驻小窗只设透明，绝不 hide/show（否则任务�
   assert.ok(calls.includes('settings:hide'), '设置窗口可以用 hide');
   assert.ok(calls.includes('settings:show'), '设置窗口截完要显示回来');
 });
+
+test('气泡收起计时可被重复调用推迟（念完后多留几秒给用户看）', async () => {
+  const bubble = new BubbleState({ autoHideMs: 20 });
+  bubble.set('这句还没看完', 'answer');
+  bubble.scheduleHide(80);
+  await new Promise(r => setTimeout(r, 50));
+  bubble.scheduleHide(80);
+  await new Promise(r => setTimeout(r, 50));
+  assert.equal(bubble.snapshot().bubble, '这句还没看完', '第二次计时应重置，不能被第一次的定时器收走');
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(bubble.snapshot().bubble, '', '最后一次计时到点应正常收起');
+});

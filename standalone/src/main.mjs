@@ -61,6 +61,11 @@ function sendStatus(message, error=false) { settingsWindow?.webContents.send('se
 // 语音播报的兜底收起时间：万一 TTS 进程挂掉、气泡会一直挂着，
 // 90 秒后无论如何收掉，不能让回答永远赖在小窗上。
 const ANSWER_MAX_HIDE_MS = 90000;
+// 回答气泡在最后一句念完之后，再多留一会儿。
+// 以前是「播完立刻 hide()」，用户的原话是「发言的时候气泡突然没有了」：
+// 短回答（一两句）语音只要两三秒，文字跟着语音一起消失，
+// 眼睛还没扫完就没了。留 4 秒让他能把话看完。
+const ANSWER_LINGER_MS = 4000;
 function speechEnabled() { return !!(config.voice.enabled && helpers?.available); }
 // 中文阅读速度按每秒 5 字估算，再留一点余量。
 function estimateReadMs(text) {
@@ -73,7 +78,8 @@ function maybeHideAnswer() {
   if (bubbleState.bubbleKind !== 'answer' || !bubbleState.bubble) return;
   if (answerStreaming) return;
   if (speechPlayed + speechFailed < speechSent) return;
-  bubbleState.hide();
+  // 念完不是立刻抹掉，先留 4 秒。重复调用只是把计时往后推，无害。
+  bubbleState.scheduleHide(ANSWER_LINGER_MS);
 }
 function registerHotkeys() {
   globalShortcut.unregisterAll();
@@ -396,6 +402,12 @@ else {
     // worker 端并发合成、按原顺序播放，所以「文字一上屏就开始出声」。
     ask.on('speech',({sentence})=>{
       if(!speechEnabled()||!sentence)return;
+      // 上一轮的句子都播完了 → 这是新一轮的第一句，三个计数从零开始。
+      // 不归零会永久偏移：上一轮只要有一句失败（speechFailed+1），
+      // 新一轮第一句还没开始播就被判「已经播完」，气泡刚出现就被收走。
+      // 手动问答靠 askStatus=thinking 重置，但自动发言刻意不走 thinking
+      // （它不该打断界面），所以必须在这里补上。
+      if(speechPlayed+speechFailed>=speechSent){speechSent=0;speechPlayed=0;speechFailed=0;}
       speechSent += 1;
       helpers.voice.start();
       helpers.voice.request('tts.speak',{text:sentence,rate:config.voice.rate,backend:config.voice.backend,voice:config.voice.voice})
