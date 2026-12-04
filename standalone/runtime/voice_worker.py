@@ -2,6 +2,7 @@
 """独立版语音进程：JSONL stdio、唯一 winsound 播放者、录音/ASR/TTS。"""
 from __future__ import annotations
 
+import copy
 import ctypes
 import hashlib
 import importlib
@@ -302,7 +303,10 @@ class SpeechPipeline:
         self.emit = emit
         self.max_inflight = max(1, int(max_inflight))
         self._cond = threading.Condition()
-        self._segments: list[str] = []
+        # 每段存 (text, voice_snapshot)。音色必须随段落一起快照：
+        # 以前只存文本，合成时读的是共享 self.tts.voice，用户在回答中途
+        # 切换音色后，已入队未合成的段会读到新音色，一轮回答里两个声音混着播。
+        self._segments: list[tuple[str, dict]] = []
         self._synth_cursor = 0
         self._play_cursor = 0
         self._ready: dict[int, tuple[str, str, int]] = {}
@@ -313,15 +317,18 @@ class SpeechPipeline:
         self._thread = threading.Thread(target=self._loop, name="speech", daemon=True)
         self._thread.start()
 
-    def submit(self, text: str) -> int:
-        """提交一段要朗读的文字，返回它在队列里的序号（-1 表示空文本）。"""
+    def submit(self, text: str, voice_snapshot: dict | None = None) -> int:
+        """提交一段要朗读的文字，返回它在队列里的序号（-1 表示空文本）。
+
+        voice_snapshot 是该段合成时要用的音色配置；没有就沿用 tts 当前值。
+        """
         text = (text or "").strip()
         if not text:
             return -1
         with self._cond:
             if self._closed:
                 return -1
-            self._segments.append(text)
+            self._segments.append((text, dict(voice_snapshot or {})))
             seq = len(self._segments) - 1
             self._cond.notify_all()
             return seq
@@ -360,16 +367,25 @@ class SpeechPipeline:
                 if self._closed:
                     return
                 seq = self._synth_cursor
-                text = self._segments[seq]
+                text, voice_snapshot = self._segments[seq]
                 self._synth_cursor += 1
                 self._inflight += 1
                 generation = self._generation
-            threading.Thread(target=self._synth, args=(seq, text, generation),
+            threading.Thread(target=self._synth,
+                             args=(seq, text, generation, voice_snapshot),
                              name=f"tts-{seq}", daemon=True).start()
 
-    def _synth(self, seq: int, text: str, generation: int) -> None:
+    def _synth(self, seq: int, text: str, generation: int, voice_snapshot: dict | None = None) -> None:
         try:
-            path, backend = self.tts.synthesize(text)
+            # 用浅拷贝套本段的音色快照：绝不能直接改共享 self.tts 的字段，
+            # 否则并发合成的另一段会被本段的音色覆盖（就是「两个角色来回切」）。
+            # 锁、Event、计数器等可变状态在浅拷贝里是共享的，序号仍唯一、取消仍生效。
+            tts = self.tts
+            if voice_snapshot:
+                tts = copy.copy(self.tts)
+                for key, value in voice_snapshot.items():
+                    setattr(tts, key, value)
+            path, backend = tts.synthesize(text)
         except Exception as exc:
             with self._cond:
                 self._inflight -= 1
@@ -837,7 +853,14 @@ class VoiceWorker:
         segments = self.split_for_speech(text) if self.split_for_speech else [text]
         if not segments:
             raise WorkerError("invalid_params", "没有可朗读的文字")
-        seqs = [self.pipeline.submit(segment) for segment in segments]
+        # 提交这一段时就把音色定死（含后端、语速），后续即便用户切音色，
+        # 本轮已入队的段也不会被改写。TTSCore 合成只需要这几个字段。
+        tts = self.tts
+        voice_snapshot = {
+            "backend": tts.backend, "voice": tts.voice, "rate": tts.rate,
+            "volume": tts.volume, "edge_timeout": tts.edge_timeout,
+        }
+        seqs = [self.pipeline.submit(segment, voice_snapshot) for segment in segments]
         seqs = [seq for seq in seqs if seq >= 0]
         if not seqs:
             raise WorkerError("invalid_params", "没有可朗读的文字")

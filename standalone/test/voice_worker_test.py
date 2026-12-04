@@ -289,6 +289,66 @@ class SpeechPipelineTest(unittest.TestCase):
         finally:
             pipeline.close()
 
+    def test_voice_snapshot_survives_later_switch(self):
+        """音色随段落快照：提交后改共享 tts.voice，不能影响已入队的段。
+
+        老大反馈「切换发言人后，一轮回答在两个角色之间来回切」。
+        根因就是合成线程读共享 tts.voice，而后续 tts.speak 会改写它。
+        """
+        class VoiceTrackingTts:
+            def __init__(self):
+                self.voice = "Xiaoxiao"
+                self.seen = []
+                self.lock = __import__("threading").Lock()
+
+            def synthesize(self, text):
+                with self.lock:
+                    self.seen.append((text, self.voice))
+                return f"/tmp/{text}.wav", "edge"
+
+        tts = VoiceTrackingTts()
+        player = RecordingPlayer()
+        pipeline = worker_module.SpeechPipeline(tts, player, lambda t, **p: None)
+        try:
+            pipeline.submit("第一句", {"voice": "Yunxi"})
+            pipeline.submit("第二句", {"voice": "Yunxi"})
+            # 模拟用户切音色：共享实例被改成新值，且发生在合成之前。
+            tts.voice = "Xiaoxiao"
+            self.assertTrue(self._wait(lambda: len(player.items) >= 2))
+            voices = [v for _, v in tts.seen]
+            self.assertEqual(voices, ["Yunxi", "Yunxi"],
+                             f"两段都该用提交时的音色快照，实际={tts.seen}")
+            self.assertEqual(tts.voice, "Xiaoxiao", "共享 tts 实例不该被合成过程改写")
+        finally:
+            pipeline.close()
+
+    def test_voice_snapshot_is_per_segment(self):
+        """不同段可以带不同音色快照（一轮里切音色时，各段用各自的）。"""
+        class VoiceTrackingTts:
+            def __init__(self):
+                self.voice = "Xiaoxiao"
+                self.seen = []
+                self.lock = __import__("threading").Lock()
+
+            def synthesize(self, text):
+                with self.lock:
+                    self.seen.append((text, self.voice))
+                time.sleep(0.05)
+                return f"/tmp/{text}.wav", "edge"
+
+        tts = VoiceTrackingTts()
+        player = RecordingPlayer()
+        pipeline = worker_module.SpeechPipeline(tts, player, lambda t, **p: None)
+        try:
+            pipeline.submit("甲句", {"voice": "Yunxi"})
+            pipeline.submit("乙句", {"voice": "Xiaobei"})
+            self.assertTrue(self._wait(lambda: len(player.items) >= 2))
+            seen = dict(tts.seen)
+            self.assertEqual(seen.get("甲句"), "Yunxi")
+            self.assertEqual(seen.get("乙句"), "Xiaobei")
+        finally:
+            pipeline.close()
+
 
 class AudioPlayerQueueTest(unittest.TestCase):
     """播放队列的取舍规则：同一次回答的分段不能互相挤掉。"""
