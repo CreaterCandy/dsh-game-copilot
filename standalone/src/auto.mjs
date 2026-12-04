@@ -20,12 +20,18 @@ export class AutoSpeaker extends EventEmitter {
     if (meta.minimized) return '前台窗口已最小化';
     const processName = String(meta.processName || '').toLowerCase();
     if (!c.auto.anyWindow && !c.auto.games.some(g => g.toLowerCase() === processName || g.toLowerCase() === `${processName}.exe`)) return '当前窗口不在允许列表';
+    // idleMs=-1 表示 P/Invoke 检测失败。旧代码把失败归 0，上层只会显示
+    // 「系统空闲时间不足」，看起来像用户一直在操作，实际是永远不触发。
+    if (meta.idleMs < 0) return '空闲时间检测不可用，自动发言已暂停';
     if ((meta.idleMs || 0) < c.auto.idleSec * 1000) return '系统空闲时间不足';
     if (meta.inputLikely) return '前台焦点可能是输入框';
     if (meta.inputDetectionAvailable === false) return '打字检测不可用，为保护隐私暂停自动发言';
     if (Date.now() < this.circuitUntil) return '失败熔断中';
     if (s.clockRollback) return '系统时钟回拨，自动发言暂停';
-    if (this.running || this.ask.current) return '已有问答或语音任务进行中';
+    // 这里不能再查 this.running：tick() 调用 canRun() 之前已经把 running=true，
+    // 旧代码等于自己把自己锁死，自动发言永远返回「已有问答或语音任务进行中」。
+    // 并发保护由 tick() 开头的 `if (this.running) return` 负责。
+    if (this.ask.current) return '已有问答或语音任务进行中';
     return null;
   }
   async tick() {
@@ -39,7 +45,13 @@ export class AutoSpeaker extends EventEmitter {
       const elapsed = Date.now() - (this.lastRunAt || 0);
       if (elapsed < c.auto.intervalSec * 1000) return this.skip(`等待下次发言（${Math.ceil((c.auto.intervalSec * 1000 - elapsed) / 1000)} 秒）`);
       const state = this.getState();
-      const shot = await this.capture.allowedCapture({ hwnd: meta.hwnd, rect: meta.rect });
+      // 整屏模式（老大 12-04 选的范围）必须和手动问答走同一条截图路径：
+      // 旧的 allowedCapture 只抓前台单窗口，还带两次严格前台断言——
+      // 前台一变（提示气泡、助理自己的窗口）就整张丢弃，连丢三次直接熔断，
+      // 表现就是「自动发言开了却永远不说话」。
+      const shot = c.api.captureScope === 'screen'
+        ? await this.capture.screenShot()
+        : await this.capture.allowedCapture({ hwnd: meta.hwnd, rect: meta.rect });
       if (shot.hash === this.lastHash) return this.skip('画面没有变化');
       const quota = state.reserveAutoQuota(c.auto.maxPerHour);
       if (!quota.ok) return this.skip(quota.reason);
@@ -50,6 +62,9 @@ export class AutoSpeaker extends EventEmitter {
     } catch (e) {
       this.failures++;
       this.lastReason = `自动发言失败：${e.message}`;
+      // 失败原因以前只写 state，日志里一点痕迹都没有：连着三次失败进入熔断后，
+      // 用户只看到「失败熔断中」，根本不知道第一次到底为什么失败。
+      this.log?.warn('auto', 'failed', { error: e.message, failures: this.failures });
       this.getState().patch({ lastSkipReason: this.lastReason });
       if (this.failures >= 3) {
         this.circuitUntil = Date.now() + 15 * 60000;

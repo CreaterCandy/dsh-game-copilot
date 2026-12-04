@@ -107,6 +107,30 @@ test('自动发言隐私门禁', async () => {
   cfg.auto.consent=false; assert.match(auto.canRun(meta),/隐私/);
   cfg.auto.consent=true; cfg.auto.games=[]; assert.match(auto.canRun(meta),/为空/);
 });
+test('自动发言 tick 不被自身 running 标志锁死', async () => {
+  // 回归：tick() 在调 canRun() 之前已经把 running=true；旧版 canRun 又检查
+  // this.running，等于自己把自己判成「已有问答或语音任务进行中」，永远不发言。
+  const cfg=structuredClone(DEFAULTS); cfg.auto.consent=true; cfg.auto.games=['game.exe'];
+  const state={state:{autoPausedUntil:0,clockRollback:false},patch(){},reserveAutoQuota:()=>({ok:true})};
+  const meta={processName:'game.exe',idleMs:10000,inputLikely:false,inputDetectionAvailable:true,isOwnProcess:false,minimized:false};
+  let screenShots=0, windowShots=0;
+  const capture={meta:async()=>meta,
+    screenShot:async()=>{screenShots++;return {hash:'new-frame',bytes:100,dataUrl:'data:image/jpeg;base64,x'};},
+    allowedCapture:async()=>{windowShots++;return {hash:'new-frame',bytes:100,dataUrl:'data:image/jpeg;base64,x'};}};
+  let submitted=0;
+  const auto=new AutoSpeaker({getConfig:()=>cfg,getState:()=>state,capture,ask:{current:null,submit:async()=>{submitted++;}},apiReady:()=>true});
+  auto.running=true;
+  assert.equal(auto.canRun(meta), null, 'running=true 是 tick 自己的状态，不应被当成已有问答');
+  auto.running=false;
+  await auto.tick();
+  assert.equal(submitted, 1, '条件满足时 tick 必须真的提交自动发言');
+  assert.equal(screenShots, 1, '整屏模式应走 screenShot（能看到多个窗口，且无前台断言）');
+  assert.equal(windowShots, 0, '整屏模式不应再走带严格前台断言的窗口截图');
+  // 真正有问答在跑时仍须拦截
+  auto.ask.current={}; auto.lastRunAt=0;
+  await auto.tick();
+  assert.equal(submitted, 1, 'ask.current 非空时必须跳过');
+});
 test('小窗宽高比固定：高度由宽度推导并夹在合法范围', () => {
   const base = overlaySizeForWidth(OVERLAY_BASE.width);
   assert.deepEqual(base, { width: 340, height: 360 });

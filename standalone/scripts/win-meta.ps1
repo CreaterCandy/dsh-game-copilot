@@ -25,7 +25,12 @@ function Get-ParentProcessId {
 }
 
 function Get-LastInputTick {
-    $type = Add-Type -MemberDefinition @'
+    # Add-Type -PassThru 在「MemberDefinition 里同时有 struct 和方法」时会返回类型数组，
+    # 把数组当类用 $type::GetLastInputInfo 调用会抛「System.Object[] 不包含该方法」，
+    # 旧代码在调用处 catch{} 后把 idleMs 归 0 —— 自动发言的空闲门禁于是永远过不去。
+    # 直接用完整类型名调用静态方法；并防止同会话 dot-source 重复注册类型。
+    if (-not ('GamePetNative.GamePetLastInputInfo' -as [type])) {
+        Add-Type -MemberDefinition @'
 [System.Runtime.InteropServices.StructLayout(LayoutKind.Sequential)]
 public struct LASTINPUTINFO {
     public uint cbSize;
@@ -34,10 +39,11 @@ public struct LASTINPUTINFO {
 [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
 [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
 public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
-'@ -Name 'GamePetLastInputInfo' -Namespace 'GamePetNative' -UsingNamespace System.Runtime.InteropServices -PassThru
+'@ -Name 'GamePetLastInputInfo' -Namespace 'GamePetNative'
+    }
     $info = New-Object 'GamePetNative.GamePetLastInputInfo+LASTINPUTINFO'
     $info.cbSize = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($info)
-    if (-not $type::GetLastInputInfo([ref]$info)) {
+    if (-not [GamePetNative.GamePetLastInputInfo]::GetLastInputInfo([ref]$info)) {
         throw 'GetLastInputInfo failed.'
     }
     return [uint32]$info.dwTime
@@ -165,9 +171,11 @@ try {
         # GetDpiForMonitor is unavailable on older Windows; resolution remains valid.
     }
 
+    # 失败必须留 -1 让上层报「检测不可用」。旧代码把失败归 0，
+    # 上层只会显示「系统空闲时间不足」——看起来像用户一直在操作，
+    # 实际是 P/Invoke 编译/调用失败，自动发言永远不触发且没人知道为什么。
     $idleMs = -1
     try { $idleMs = [int64][Environment]::TickCount - [int64](Get-LastInputTick) } catch { }
-    if ($idleMs -lt 0) { $idleMs = 0 }
 
     $ownIds = @{}
     foreach ($id in $OwnProcessIds) { if ($id -gt 0) { $ownIds[[int64]$id] = $true } }
@@ -225,6 +233,7 @@ try {
             scaleFactor = $scaleFactor
         }
         idleMs = $idleMs
+        idleAvailable = ($idleMs -ge 0)
         inputLikely = $inputLikely
         inputDetectionAvailable = $inputDetectionAvailable
         isOwnProcess = [bool]$isOwnProcess
