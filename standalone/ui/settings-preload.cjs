@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('copilot', {
   getConfig: () => ipcRenderer.invoke('config:get'),
+  getDefaults: () => ipcRenderer.invoke('config:defaults'),
   setConfig: patch => ipcRenderer.invoke('config:set', patch),
   testApi: () => ipcRenderer.invoke('config:test-api'),
   getState: () => ipcRenderer.invoke('state:get'),

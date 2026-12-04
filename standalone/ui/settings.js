@@ -150,6 +150,9 @@ async function renderState(s) {
 function status(msg, error=false) { $('status').textContent=msg; $('status').style.color=error?'#b42318':'#187344'; }
 $('save').onclick=async()=>{ status('保存中…'); try { fill(await copilot.setConfig(collect())); await syncSizeUi(); status('已保存'); } catch(e) { status(e.message,true); } };
 $('testApi').onclick=async()=>{ $('apiResult').textContent='测试中…'; try { const r=await copilot.testApi(); $('apiResult').textContent=`连接成功 · ${r.model} · ${r.sample}`; } catch(e) { $('apiResult').textContent=e.message; } };
+// 恢复推荐人设：只填进输入框，不自动保存。
+// 直接覆盖用户写好的性格太粗暴了，让他先看一眼再决定要不要存。
+$('resetPersona').onclick=async()=>{ try { const d=await copilot.getDefaults(); $('persona').value=d.persona; $('personaHint').textContent='已填入推荐人设，点「保存设置」生效'; } catch(e) { $('personaHint').textContent=e.message; } };
 $('previewTts').onclick=async()=>{ try { await copilot.previewTts(); status('试听已播放'); } catch(e) { status(e.message,true); } };
 // 麦克风电平包络柱状图：说话时能直接看到某格跳起来，
 // 这样「没声音」就能立刻区分成「设备坏了」还是「我没说话」。

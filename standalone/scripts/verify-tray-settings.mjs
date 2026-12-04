@@ -117,6 +117,23 @@ async function main() {
     const bridgeOk = await evaluate('!!window.copilot');
     verdict('设置页 preload 桥可用', bridgeOk === true, String(bridgeOk));
 
+    // ── 「恢复推荐人设」按钮：确认出厂人设能取到，且不写死宠物位置 ──────
+    console.log('\n=== 恢复推荐人设 ===');
+    const reset = await evaluate(`(async () => {
+      const d = await window.copilot.getDefaults();
+      const box = document.getElementById('persona');
+      box.value = '临时改坏的人设';
+      document.getElementById('resetPersona').click();
+      await new Promise(r => setTimeout(r, 400));
+      return JSON.stringify({ def: d && d.persona, box: box.value, hint: document.getElementById('personaHint').textContent });
+    })()`);
+    let r = {};
+    try { r = JSON.parse(reset); } catch {}
+    verdict('出厂人设能通过 IPC 取到', typeof r.def === 'string' && r.def.length > 20, String(r.def || '').slice(0, 30));
+    verdict('推荐人设不写死宠物位置', !String(r.def || '').includes('右下角'), '不应出现「右下角」');
+    verdict('点击后把人设填回输入框', String(r.box || '').startsWith('你是主人电脑桌面'), String(r.box || '').slice(0, 24));
+    verdict('提示用户需手动保存', String(r.hint || '').includes('保存'), r.hint || '');
+
     // ── 关闭设置页：触发主进程的 close 事件（preventDefault + hide）──────
     console.log('\n=== 关闭设置页 ===');
     const before = probeWindow();

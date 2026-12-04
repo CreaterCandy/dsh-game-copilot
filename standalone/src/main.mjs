@@ -4,7 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import fs from 'node:fs';
 import { paths } from './paths.mjs';
 import { ConfigStore } from './config-store.mjs';
-import { overlaySizeForWidth } from './config.mjs';
+import { overlaySizeForWidth, DEFAULT_PERSONA } from './config.mjs';
 import { StateStore } from './state.mjs';
 import { SecretStore } from './secrets.mjs';
 import { Logger } from './log.mjs';
@@ -426,7 +426,11 @@ else {
     else if(!asrModelReady())sendStatus('Python 已就绪，但 ASR 模型未安装；请运行 tools\\fetch-model.ps1，文字和看图不受影响',true);
     logger.info('app','started',{version:app.getVersion(),python:helpers.available});
     ipcGuard=registerIpc({ipcMain,getSettingsWindow:()=>settingsWindow,getOverlayWindow:()=>overlayWindow,settingsFile:path.join(root,'ui','settings.html'),overlayFile:path.join(root,'ui','overlay','overlay.html'),logger,handlers:{
-      'config:get':()=>publicConfig(),'config:set':p=>saveConfig(p),'config:test-api':()=>llm.test(),'state:get':()=>({...state.state,...publicConfig(),...bubbleState.snapshot(),lastAnswer,autoPaused:state.state.autoPausedUntil>Date.now(),lastSkipReason:auto.lastReason,sessionAutoRequests:state.state.sessionAutoRequests,pythonAvailable:helpers.available,asrModelReady:asrModelReady(),helpers:{system:helpers.system?.health||'disabled',voice:helpers.voice?.health||'stopped'}}),
+      'config:get':()=>publicConfig(),'config:set':p=>saveConfig(p),'config:test-api':()=>llm.test(),
+      // 出厂人设单独取：设置页要能一键恢复推荐值。
+      // 以前它只存在于 config.mjs 里，老用户改了人设之后，代码里再怎么改默认值
+      // 都推不到他们身上——相当于这段文案对他们永久冻结。
+      'config:defaults':()=>({ persona: DEFAULT_PERSONA }),'state:get':()=>({...state.state,...publicConfig(),...bubbleState.snapshot(),lastAnswer,autoPaused:state.state.autoPausedUntil>Date.now(),lastSkipReason:auto.lastReason,sessionAutoRequests:state.state.sessionAutoRequests,pythonAvailable:helpers.available,asrModelReady:asrModelReady(),helpers:{system:helpers.system?.health||'disabled',voice:helpers.voice?.health||'stopped'}}),
       'ask:submit':async p=>{
         if(p.mode==='type'&&p.withImage!==false){
           // 打字提问的画面是抢焦点之前抓的：小窗一旦聚焦，前台就只剩它自己。
