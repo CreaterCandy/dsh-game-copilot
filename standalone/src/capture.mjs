@@ -193,15 +193,17 @@ export class CaptureService {
       // 已经由系统排除在捕获之外（SetWindowDisplayAffinity）的窗口一律不动：
       // 它本来就不会出现在截图里，再设透明只会让用户看见「闪一下」。
       if (w.__protected) { dims.push('protected'); return; }
-      // 其余窗口统一用「全透明」而不是 hide()：
-      // hide/show 会改变可见性，Windows 把它当「应用有动静」，任务栏图标会闪。
-      // 透明只是不参与合成，位置、焦点、可见性全不变。
+      // 默认**不动任何窗口**。老大的原话是「小宠有眼睛，应该看到整个屏幕」——
+      // 屏幕上有设置页，那就是真实画面的一部分。以前为了「别让模型看到设置页」
+      // 去 hide() 所有窗口，反而让用户看到界面闪一下，代价大于收益。
+      // 只有明确标记 __dimForCapture 的窗口才会被藏（留给以后确实需要的场景）。
+      if (!w.__dimForCapture) return;
       if (dimByOpacity(w)) { dims.push('opacity'); return; }
-      // 个别窗口不支持 setOpacity 时才退回隐藏（会闪，但至少截图是干净的）。
       try { w.hide(); w.__dimmedByHide = true; dims.push('hide'); } catch { /* ignore */ }
     };
     const restore = (w, i) => {
-      if (w.isDestroyed() || w.__protected) return;   // 没动过它，也别去动它
+      // 没动过的窗口别去碰它：设一次 opacity=1 也是可见性变化，会闪。
+      if (w.isDestroyed() || w.__protected || !w.__dimForCapture) return;
       try { w.setOpacity(1); } catch { /* ignore */ }
       if (w.__dimmedByHide) {
         delete w.__dimmedByHide;

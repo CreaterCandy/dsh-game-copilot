@@ -446,10 +446,10 @@ test('静默暗号容忍模型的小修饰（代码块/句号/单层方括号）
   }
 });
 
-test('整屏截图对常驻小窗只设透明，绝不 hide/show（否则任务栏图标会闪）', async () => {
-  // 复现的老问题：每次自动发言截屏都把桌宠 hide() 再 show()，
-  // Windows 把这次可见性变化当成「应用有动静」，任务栏图标闪一下。
-  // 自动发言每轮都截屏，于是闪得有节奏，看起来像有新消息。
+test('整屏截图不改动任何窗口：小窗靠系统保护排除，设置页保留在画面里', async () => {
+  // 老大 12-05 的原话：「小宠有眼睛，应该看到整个屏幕」。
+  // 所以截图不再为了「别拍到设置页」去 hide/透明任何窗口——
+  // 那一下可见性变化正是任务栏图标闪烁和界面闪动的来源。
   const calls = [];
   const mkWin = (kind, visible) => ({
     __kind: kind, isDestroyed: () => false, isVisible: () => visible,
@@ -469,13 +469,7 @@ test('整屏截图对常驻小窗只设透明，绝不 hide/show（否则任务�
   const cap = new CaptureService({ ownPid: 1, root: '.', electron, logger: null });
   const shot = await cap.screenShot();
   assert.ok(shot.bytes.length > 0, '截图本身必须成功');
-  assert.ok(!calls.includes('overlay:hide'), '常驻小窗不能被 hide');
-  assert.ok(calls.includes('overlay:opacity=0'), '常驻小窗应该用透明藏起来');
-  assert.ok(calls.includes('overlay:opacity=1'), '截完必须恢复不透明');
-  // 设置窗口也不再 hide/show：可见性一变，任务栏图标就会闪。
-  assert.ok(!calls.includes('settings:hide'), '设置窗口也不该被 hide');
-  assert.ok(calls.includes('settings:opacity=0'), '设置窗口应该用透明藏起来');
-  assert.ok(calls.includes('settings:opacity=1'), '截完必须恢复');
+  assert.deepEqual(calls, [], '截图过程中不该对任何窗口做可见性或透明度改动');
 });
 
 test('已由系统排除捕获的窗口一律不动（连透明都不设）', async () => {

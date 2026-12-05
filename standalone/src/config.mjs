@@ -26,6 +26,9 @@ export const DEFAULTS = {
   // anyWindow 默认为 true：陪伴是全天候的，不是只陪某一款游戏。
   // 真在意隐私的人可以关掉它、只填几个进程名，那时白名单才生效。
   auto: { enabled: true, consent: false, intervalSec: 60, idleSec: 5, anyWindow: true, games: [], maxPerHour: 60 },
+  // 启动时是否弹出设置页。默认不弹：配好之后它应该安静地待在托盘里，
+  // 只有第一次启动（还没有配置文件）才强制弹一次，否则用户不知道怎么填 Key。
+  ui: { showSettingsOnStart: false },
   overlay: { width: OVERLAY_BASE.width, height: OVERLAY_BASE.height },
   memory: { limit: 3 },
 };
@@ -81,6 +84,7 @@ export function validateConfig(input) {
   if (![0.5, 0.8, 1.0, 1.2, 1.5, 2.0].includes(c.voice.rate)) errors.push('语速无效');
   if (!Number.isInteger(c.voice.maxRecordSec) || !finite(c.voice.maxRecordSec, 5, 300)) errors.push('录音时长越界');
   if (!str(c.voice.inputDevice, 100)) errors.push('麦克风设备标识无效');
+  if (typeof c.ui?.showSettingsOnStart !== 'boolean') errors.push('ui.showSettingsOnStart 必须为布尔值');
   if (typeof c.auto.enabled !== 'boolean' || typeof c.auto.consent !== 'boolean' || typeof c.auto.anyWindow !== 'boolean') errors.push('自动发言开关类型错误');
   if (!Number.isInteger(c.auto.intervalSec) || !finite(c.auto.intervalSec, 15, 3600)) errors.push('自动发言间隔越界');
   if (!finite(c.auto.idleSec, 0, 300)) errors.push('空闲阈值越界');

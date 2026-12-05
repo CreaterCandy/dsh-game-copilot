@@ -220,13 +220,25 @@ function saveConfig(patch={}) {
   registerHotkeys(); syncVoiceRuntime(); applyOverlaySize(); emitState(); return publicConfig();
 }
 let ipcGuard=null;
-function createSettingsWindow() {
+function createSettingsWindow({ show = true } = {}) {
   const common={ contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true };
-  settingsWindow=new BrowserWindow({width:820,height:900,minWidth:640,minHeight:600,show:false,title:'Game Pet Copilot 设置',backgroundColor:'#f3f6fa',webPreferences:{...common,preload:path.join(root,'ui','settings-preload.cjs')}});
+  // show 由调用方决定，并在**构造时**就定下来。
+  // 实测在 Electron 33 上「构造 show:false + ready-to-show 里 show()」会失效：
+  // 窗口 isVisible() 一直是 false（却拿着焦点），必须再 show 一次才出来。
+  // 构造时就给 true，绕开这个竞态；backgroundColor 保证不会白闪。
+  settingsWindow=new BrowserWindow({width:820,height:900,minWidth:640,minHeight:600,show:!!show,title:'Game Pet Copilot 设置',backgroundColor:'#f3f6fa',webPreferences:{...common,preload:path.join(root,'ui','settings-preload.cjs')}});
   settingsWindow.__kind='settings';
   settingsWindow.setMenuBarVisibility(false);
   const win=settingsWindow;
-  win.once('ready-to-show',()=>{ if(!win.isDestroyed()) win.show(); });
+  // 启动时不弹设置页是默认行为：配好之后它应该安静待在托盘里。
+  // 只有「第一次启动」或用户明确勾了「启动时显示设置」才弹。
+  win.once('ready-to-show',()=>{
+    // 兜底：构造时 show 的那一帧还没内容，这里再 show 一次保证拿到前台焦点。
+    if(show && !win.isDestroyed()){
+      try { win.show(); } catch(e){ logger.error('window','settings_show_failed',{ error:e.message }); }
+    }
+    logger.info('window','settings_ready',{ show:!!show, visible:!win.isDestroyed()&&win.isVisible() });
+  });
   win.loadFile(path.join(root,'ui','settings.html'));
   // 点 X 时「隐藏」而不是「销毁」。两个原因：
   //   ① 以前这里只有 closed→settingsWindow=null，托盘的 settingsWindow?.show()
@@ -240,9 +252,9 @@ function createSettingsWindow() {
   win.webContents.on('render-process-gone',()=>{ if(!win.isDestroyed()) win.webContents.reload(); });
   ipcGuard?.attach();
 }
-function configureWindows() {
+function configureWindows(firstRun) {
   const common={ contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true };
-  createSettingsWindow();
+  createSettingsWindow({ show: !!firstRun || !!config.ui?.showSettingsOnStart });
   const saved=state.state.overlay;
   overlayWindow=new BrowserWindow({width:config.overlay.width,height:config.overlay.height,x:Number.isFinite(saved.x)?saved.x:undefined,y:Number.isFinite(saved.y)?saved.y:undefined,transparent:true,frame:false,resizable:false,alwaysOnTop:true,skipTaskbar:true,show:saved.visible!==false,webPreferences:{...common,preload:path.join(root,'ui','overlay','preload.cjs')}});
   // 截图时要区分「常驻小窗」和「设置窗口」：小窗只能设透明，不能 hide()
@@ -286,7 +298,7 @@ function openSettings() {
     reopeningSettings = false;
   }
   settingsWindow = null;
-  createSettingsWindow();
+  createSettingsWindow({ show: false });
   // 短暂置顶再恢复，绕开 Windows 前台锁定导致的「开了但被压在后面」。
   settingsWindow.setAlwaysOnTop(true);
   settingsWindow.show();
@@ -302,7 +314,14 @@ function openSettings() {
   logger.info('window','settings_opened',{ via:'tray-or-second-instance', recreated:true, raised:true });
 }
 function makeTray() {
-  const icon=nativeImage.createFromDataURL('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=');
+  // 以前这里是一个 1×1 的透明像素，托盘里等于看不见，只能靠位置去猜。
+  // 现在用 assets/tray.png（暖橙圆角底 + 两只眼睛，见 scripts/make-tray-icon.cjs）。
+  // 读不到时仍然回退到透明占位，绝不能因为图标文件缺失就让托盘起不来。
+  let icon=nativeImage.createFromPath(path.join(assetRoot,'assets','tray.png'));
+  if(icon.isEmpty()){
+    logger.warn('window','tray_icon_missing',{ path:path.join(assetRoot,'assets','tray.png') });
+    icon=nativeImage.createFromDataURL('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=');
+  }
   tray=new Tray(icon); tray.setToolTip('Game Pet Copilot');
   tray.on('click',openSettings);
   const menu=()=>[
@@ -409,6 +428,9 @@ if(!gotLock) app.quit();
 else {
   app.on('second-instance',openSettings);
   app.whenReady().then(()=>{
+    // 第一次启动 = 还没有配置文件。这时必须把设置页弹出来，
+    // 否则用户不知道该填 API Key，会以为软件坏了。
+    const firstRun=!fs.existsSync(paths.config);
     const loaded=new ConfigStore(paths.config,{onWarning:w=>logger.warn('config','load_warning',{message:w})}).load();
     config=loaded.config; state=new StateStore(paths.state);state.load();
     secrets=new SecretStore();const encrypted=secrets.init(safeStorage);
@@ -453,7 +475,7 @@ else {
     // 轻量前台查询优先走 Python（ctypes，约 200ms），没有 Python 才退回 PowerShell。
     capture.python = helpers.python;
     auto=new AutoSpeaker({getConfig:()=>config,getState:()=>state,capture,ask,apiReady:()=>!!apiKey,logger});
-    configureWindows();makeTray();registerHotkeys();setupVoice();auto.start();emitState();
+    configureWindows(firstRun);makeTray();registerHotkeys();setupVoice();auto.start();emitState();
     for(const w of loaded.warnings)sendStatus(w,true);
     if(!encrypted)sendStatus('系统密钥加密不可用；保存 Key 将被拒绝',true);
     if(!helpers.available)sendStatus('未检测到 Python 语音环境，文字和看图功能可正常使用');

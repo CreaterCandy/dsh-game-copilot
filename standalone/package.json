@@ -18,10 +18,46 @@
   "build": {
     "appId": "com.creatercandy.gamepetcopilot",
     "productName": "Game Pet Copilot",
-    "files": ["src/**/*", "ui/**/*", "config.example.json", "package.json"],
-    "extraResources": [{"from": "runtime", "to": "runtime", "filter": ["**/*"]}, {"from": "scripts", "to": "scripts", "filter": ["**/*.ps1"]}],
-    "win": {"target": ["portable", "zip"]},
-    "portable": {"artifactName": "GamePetCopilot-${version}-portable.${ext}"},
-    "zip": {"artifactName": "GamePetCopilot-${version}.${ext}"}
+    "files": [
+      "src/**/*",
+      "ui/**/*",
+      "config.example.json",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "runtime",
+        "to": "runtime",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "scripts",
+        "to": "scripts",
+        "filter": [
+          "**/*.ps1"
+        ]
+      },
+      {
+        "from": "assets",
+        "to": "assets",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "portable",
+        "zip"
+      ]
+    },
+    "portable": {
+      "artifactName": "GamePetCopilot-${version}-portable.${ext}"
+    },
+    "zip": {
+      "artifactName": "GamePetCopilot-${version}.${ext}"
+    }
   }
 }

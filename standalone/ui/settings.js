@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
 let cfg;
-const fields = { baseURL:'api.baseURL', model:'api.model', vision:'api.vision', captureScope:'api.captureScope', persona:'persona', clipboardAsk:'hotkeys.clipboardAsk', typeAsk:'hotkeys.typeAsk', toggleOverlay:'hotkeys.toggleOverlay', voiceEnabled:'voice.enabled', voiceBackend:'voice.backend', voiceVoice:'voice.voice', voiceRate:'voice.rate', voiceInputDevice:'voice.inputDevice', autoEnabled:'auto.enabled', autoConsent:'auto.consent', autoInterval:'auto.intervalSec', autoIdle:'auto.idleSec', autoMax:'auto.maxPerHour', autoAny:'auto.anyWindow' };
+const fields = { baseURL:'api.baseURL', model:'api.model', vision:'api.vision', captureScope:'api.captureScope', persona:'persona', clipboardAsk:'hotkeys.clipboardAsk', typeAsk:'hotkeys.typeAsk', toggleOverlay:'hotkeys.toggleOverlay', voiceEnabled:'voice.enabled', voiceBackend:'voice.backend', voiceVoice:'voice.voice', voiceRate:'voice.rate', voiceInputDevice:'voice.inputDevice', autoEnabled:'auto.enabled', autoConsent:'auto.consent', autoInterval:'auto.intervalSec', autoIdle:'auto.idleSec', autoMax:'auto.maxPerHour', autoAny:'auto.anyWindow', showOnStart:'ui.showSettingsOnStart' };
 const get = p => p.split('.').reduce((o,k)=>o[k],cfg);
 const set = (p,v) => { const keys=p.split('.'); let o=cfg; for(const k of keys.slice(0,-1)) o=o[k]; o[keys.at(-1)]=v; };
 function fill(c) {
