@@ -190,11 +190,18 @@ export class CaptureService {
     };
     const dims = [];
     const dim = w => {
-      if (keepFocus || w.__kind === 'overlay') { if (dimByOpacity(w)) { dims.push('opacity'); return; } }
+      // 已经由系统排除在捕获之外（SetWindowDisplayAffinity）的窗口一律不动：
+      // 它本来就不会出现在截图里，再设透明只会让用户看见「闪一下」。
+      if (w.__protected) { dims.push('protected'); return; }
+      // 其余窗口统一用「全透明」而不是 hide()：
+      // hide/show 会改变可见性，Windows 把它当「应用有动静」，任务栏图标会闪。
+      // 透明只是不参与合成，位置、焦点、可见性全不变。
+      if (dimByOpacity(w)) { dims.push('opacity'); return; }
+      // 个别窗口不支持 setOpacity 时才退回隐藏（会闪，但至少截图是干净的）。
       try { w.hide(); w.__dimmedByHide = true; dims.push('hide'); } catch { /* ignore */ }
     };
     const restore = (w, i) => {
-      if (w.isDestroyed()) return;
+      if (w.isDestroyed() || w.__protected) return;   // 没动过它，也别去动它
       try { w.setOpacity(1); } catch { /* ignore */ }
       if (w.__dimmedByHide) {
         delete w.__dimmedByHide;

@@ -177,20 +177,34 @@ export class AskService extends EventEmitter {
       messages.push({ role: 'user', content: userText });
 
       // 逐句派发：每凑够一句就送 TTS，不用等整段生成完。
-      // 自动发言例外：它的正文可能就是一个「我不说话」的暗号，
-      // 边收边念会把暗号念出来，等看清全文再决定要不要出声。
-      const streamable = mode !== 'auto';
+      // 自动发言要额外防一手：它的正文可能就是一个「我不说话」的暗号。
+      // 但以前是「干脆不走流式」，代价是必须等整段生成完才出声（实测 3–8 秒，
+      // 最慢 24 秒）。现在改成只压住开头几个字符——暗号一定以 "[" 开头，
+      // 只要首字符不是它，立刻放行，边生成边合成。
       let spoken = 0;
       const splitter = new SentenceSplitter(sentence => {
         if (this.current !== run) return;
         spoken += 1;
         this.emit('speech', { sentence, mode });
       });
+      let held = '';
+      let released = mode !== 'auto';
+      const onDelta = (delta) => {
+        if (this.current !== run) return;
+        if (released) { splitter.push(delta); return; }
+        held += delta;
+        const head = held.replace(/^\s+/, '');
+        if (head && !head.startsWith('[')) {
+          released = true;
+          splitter.push(held);
+          held = '';
+        }
+      };
       const result = await this.llm.chat({
         messages,
         image: shot,
         signal: controller.signal,
-        onDelta: streamable ? (delta) => { if (this.current === run) splitter.push(delta); } : undefined,
+        onDelta,
       });
       if (mode === 'auto' && isPass(result.text)) {
         // 看过、没事、不打扰：整体静默，连状态都不发。
@@ -198,6 +212,14 @@ export class AskService extends EventEmitter {
         this.log?.info('ask', 'auto_silent', { scene: context?.app ? sceneOf(context.app, context.title).key : 'unknown' });
         if (this.current === run) this.current = null;
         return { silent: true, text: '' };
+      }
+      // 一直被压住没放行：说明整段都以 "[" 开头。真的暗号上面已经返回了，
+      // 走到这里说明是罕见的格式（比如 [注] 开头的一句），整体放出去，
+      // 宁可晚一点也不要吞掉正常内容。
+      if (!released) {
+        const tail = held.trim();
+        held = '';
+        if (tail) splitter.push(tail);
       }
       splitter.flush();
       // 端点不支持流式时 onDelta 一次都不会触发，

@@ -28,12 +28,16 @@ export class AutoSpeaker extends EventEmitter {
       const hit = c.auto.games.some(g => String(g).toLowerCase().replace(/\.exe$/, '') === proc);
       if (!hit) return '当前窗口不在允许列表';
     }
-    // idleMs=-1 表示 P/Invoke 检测失败。旧代码把失败归 0，上层只会显示
-    // 「系统空闲时间不足」，看起来像用户一直在操作，实际是永远不触发。
-    if (meta.idleMs < 0) return '空闲时间检测不可用，自动发言已暂停';
-    if ((meta.idleMs || 0) < c.auto.idleSec * 1000) return '系统空闲时间不足';
-    if (meta.inputLikely) return '前台焦点可能是输入框';
-    if (meta.inputDetectionAvailable === false) return '打字检测不可用，为保护隐私暂停自动发言';
+    // 老大 12-05 的明确选择：任何场景都允许在她操作电脑时开口。
+    // 所以「系统空闲 5 秒」不再是门槛——打游戏、看剧时手一直在动，
+    // 旧逻辑等于「只在你离开键盘时陪你」，和陪伴定位相反。
+    // 只保留一条真正的打扰保护：焦点落在输入框里时不说话。
+    if (meta.inputLikely) return '前台焦点像是输入框，先不打扰';
+    if (meta.inputDetectionAvailable === false || meta.idleMs < 0) {
+      // 拿不到输入焦点信息时不能直接禁言：游戏窗口的 UIAutomation 经常检测失败，
+      // 一刀切禁言 = 打游戏时永远不开口。退化为用系统空闲兜底（至少 3 秒）。
+      if ((meta.idleMs || 0) < Math.max(3000, c.auto.idleSec * 1000)) return '拿不到输入焦点信息，且刚有键鼠活动';
+    }
     if (Date.now() < this.circuitUntil) return '失败熔断中';
     if (s.clockRollback) return '系统时钟回拨，自动发言暂停';
     // 这里不能再查 this.running：tick() 调用 canRun() 之前已经把 running=true，

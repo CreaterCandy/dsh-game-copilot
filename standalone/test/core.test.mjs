@@ -472,9 +472,32 @@ test('整屏截图对常驻小窗只设透明，绝不 hide/show（否则任务�
   assert.ok(!calls.includes('overlay:hide'), '常驻小窗不能被 hide');
   assert.ok(calls.includes('overlay:opacity=0'), '常驻小窗应该用透明藏起来');
   assert.ok(calls.includes('overlay:opacity=1'), '截完必须恢复不透明');
-  // 设置窗口偶尔打开，隐藏一次无所谓
-  assert.ok(calls.includes('settings:hide'), '设置窗口可以用 hide');
-  assert.ok(calls.includes('settings:show'), '设置窗口截完要显示回来');
+  // 设置窗口也不再 hide/show：可见性一变，任务栏图标就会闪。
+  assert.ok(!calls.includes('settings:hide'), '设置窗口也不该被 hide');
+  assert.ok(calls.includes('settings:opacity=0'), '设置窗口应该用透明藏起来');
+  assert.ok(calls.includes('settings:opacity=1'), '截完必须恢复');
+});
+
+test('已由系统排除捕获的窗口一律不动（连透明都不设）', async () => {
+  const calls = [];
+  const win = {
+    __kind: 'overlay', __protected: true,
+    isDestroyed: () => false, isVisible: () => true,
+    setOpacity: v => calls.push(`opacity=${v}`),
+    hide: () => calls.push('hide'),
+    show: () => calls.push('show'),
+  };
+  const bitmap = { getSize: () => ({ width: 10, height: 10 }), toJPEG: () => Buffer.from('jpeg'), resize: () => bitmap };
+  const electron = {
+    BrowserWindow: { getAllWindows: () => [win] },
+    screen: { getPrimaryDisplay: () => ({ id: 1, bounds: { width: 10, height: 10 }, scaleFactor: 1 }) },
+    desktopCapturer: { getSources: async () => [{ display_id: '1', thumbnail: { toPNG: () => Buffer.from('png') } }] },
+    nativeImage: { createFromBuffer: () => bitmap },
+  };
+  const cap = new CaptureService({ ownPid: 1, root: '.', electron, logger: null });
+  const shot = await cap.screenShot();
+  assert.ok(shot.bytes.length > 0);
+  assert.deepEqual(calls, [], '系统已排除的窗口不该有任何可见性/透明度改动');
 });
 
 test('气泡收起计时可被重复调用推迟（念完后多留几秒给用户看）', async () => {
@@ -487,4 +510,61 @@ test('气泡收起计时可被重复调用推迟（念完后多留几秒给用�
   assert.equal(bubble.snapshot().bubble, '这句还没看完', '第二次计时应重置，不能被第一次的定时器收走');
   await new Promise(r => setTimeout(r, 60));
   assert.equal(bubble.snapshot().bubble, '', '最后一次计时到点应正常收起');
+});
+
+test('自动发言改成缓冲首句：不是暗号就边生成边合成，不再等整段', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  const speech = [];
+  let checkedBeforeReturn = false;
+  const llm = {
+    chat: async ({ onDelta }) => {
+      onDelta('我看到你在看纸牌屋。');
+      // 关键断言：模型还没返回，第一句就应该已经送去合成了
+      checkedBeforeReturn = speech.length === 1;
+      onDelta('这一集节奏不错。');
+      return { text: '我看到你在看纸牌屋。这一集节奏不错。', usage: {} };
+    },
+  };
+  const service = new AskService({ llm, capture: {}, getConfig: () => cfg, getText: async () => '', logger: null });
+  service.on('speech', s => speech.push(s.sentence));
+  await service.submit({
+    mode: 'auto',
+    image: { dataUrl: 'data:image/jpeg;base64,AAA', bytes: 3 },
+    context: { app: 'chrome.exe', title: '纸牌屋 - 哔哩哔哩' },
+  });
+  assert.equal(checkedBeforeReturn, true, '第一句必须在整段生成完之前就送去合成');
+  assert.equal(speech.length, 2, '两句都应该播出');
+});
+
+test('暗号在流式里也不会被念出来（首字符是 [ 就压住）', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  const speech = [];
+  const llm = {
+    chat: async ({ onDelta }) => {
+      onDelta('[[PA');
+      onDelta('SS]]');
+      return { text: '[[PASS]]', usage: {} };
+    },
+  };
+  const service = new AskService({ llm, capture: {}, getConfig: () => cfg, getText: async () => '', logger: null });
+  service.on('speech', s => speech.push(s.sentence));
+  const res = await service.submit({ mode: 'auto', image: { dataUrl: 'x', bytes: 1 }, context: {} });
+  assert.equal(res.silent, true);
+  assert.equal(speech.length, 0, '暗号一个字都不该念');
+});
+
+test('以 [ 开头但不是暗号的内容不能被吞掉', async () => {
+  const cfg = structuredClone(DEFAULTS);
+  const speech = [];
+  const llm = {
+    chat: async ({ onDelta }) => {
+      onDelta('[注] 这一集先别快进。');
+      return { text: '[注] 这一集先别快进。', usage: {} };
+    },
+  };
+  const service = new AskService({ llm, capture: {}, getConfig: () => cfg, getText: async () => '', logger: null });
+  service.on('speech', s => speech.push(s.sentence));
+  const res = await service.submit({ mode: 'auto', image: { dataUrl: 'x', bytes: 1 }, context: {} });
+  assert.equal(res.silent, undefined);
+  assert.equal(speech.length, 1, '被压住的内容最后必须整体放出去');
 });

@@ -248,6 +248,24 @@ function configureWindows() {
   // 截图时要区分「常驻小窗」和「设置窗口」：小窗只能设透明，不能 hide()
   // （hide/show 会让任务栏图标闪一下，自动发言每轮都要截屏，于是闪得有节奏）。
   overlayWindow.__kind='overlay';
+  // 让 Windows 自己把这个窗口从捕获里排除（SetWindowDisplayAffinity /
+  // WDA_EXCLUDEFROMCAPTURE）。生效时截图里根本看不到桌宠，
+  // 连「变透明那一下」都不需要——这是唯一能让它彻底不闪的做法。
+  // 用 __protected 标记告诉 capture.mjs「这个窗口别动它」；
+  // 万一某些显卡/系统版本上不生效（截图里仍能看到桌宠），把这个标记去掉即可回退。
+  //
+  // SELF_CAP_NO_PROTECT=1 是对照实验用的：仍然告诉 capture 别动它，但不真的开保护。
+  // 这样如果截图里出现了桌宠，就证明「不进截图」确实是这层系统保护带来的，
+  // 而不是碰巧被别的机制挡掉了。
+  if (process.env.SELF_CAP_NO_PROTECT === '1') {
+    overlayWindow.__protected = true;
+    logger.info('window','content_protection_skipped',{ reason:'contrast-test' });
+  } else {
+    try {
+      overlayWindow.setContentProtection(true);
+      overlayWindow.__protected = true;
+    } catch (e) { logger.warn('window','content_protection_failed',{ error:e.message }); }
+  }
   overlayWindow.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true});
   overlayWindow.setFocusable(false);
   setOverlayMousePassthrough(true);
