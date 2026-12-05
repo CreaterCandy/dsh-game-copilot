@@ -42,7 +42,7 @@ def cb(h, l):
         titles.append((h, b.value))
     return True
 u.EnumWindows(CB(cb), 0)
-hit = next(((h, i) for i, (h, t) in enumerate(titles) if 'Game Pet Copilot' in t), None)
+hit = next(((h, i) for i, (h, t) in enumerate(titles) if 'Desk Pet Copilot' in t), None)
 if not hit:
     print(json.dumps({'found': False}))
 else:

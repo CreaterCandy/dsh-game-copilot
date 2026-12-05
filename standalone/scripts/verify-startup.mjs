@@ -31,7 +31,7 @@ def cb(h, l):
     n = u.GetWindowTextLengthW(h)
     b = ctypes.create_unicode_buffer(n + 1)
     u.GetWindowTextW(h, b, n + 1)
-    if b.value and ('Game Pet' in b.value or 'electron' in b.value.lower()):
+    if b.value:
         found.append({'title': b.value, 'visible': bool(u.IsWindowVisible(h)), 'pid': pid.value})
     return True
 u.EnumWindows(CB(cb), 0)
@@ -42,7 +42,7 @@ function windows(pid) {
   catch { return []; }
 }
 function settingsVisible(list) {
-  return list.some(w => w.title.includes('Game Pet Copilot 设置') && w.visible);
+  return list.some(w => w.title.includes('Desk Pet Copilot 设置') && w.visible);
 }
 
 let pass = 0, fail = 0;

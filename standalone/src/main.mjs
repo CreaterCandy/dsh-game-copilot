@@ -226,7 +226,7 @@ function createSettingsWindow({ show = true } = {}) {
   // 实测在 Electron 33 上「构造 show:false + ready-to-show 里 show()」会失效：
   // 窗口 isVisible() 一直是 false（却拿着焦点），必须再 show 一次才出来。
   // 构造时就给 true，绕开这个竞态；backgroundColor 保证不会白闪。
-  settingsWindow=new BrowserWindow({width:820,height:900,minWidth:640,minHeight:600,show:!!show,title:'Game Pet Copilot 设置',backgroundColor:'#f3f6fa',webPreferences:{...common,preload:path.join(root,'ui','settings-preload.cjs')}});
+  settingsWindow=new BrowserWindow({width:820,height:900,minWidth:640,minHeight:600,show:!!show,title:'Desk Pet Copilot 设置',backgroundColor:'#f3f6fa',webPreferences:{...common,preload:path.join(root,'ui','settings-preload.cjs')}});
   settingsWindow.__kind='settings';
   settingsWindow.setMenuBarVisibility(false);
   const win=settingsWindow;
@@ -322,7 +322,7 @@ function makeTray() {
     logger.warn('window','tray_icon_missing',{ path:path.join(assetRoot,'assets','tray.png') });
     icon=nativeImage.createFromDataURL('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=');
   }
-  tray=new Tray(icon); tray.setToolTip('Game Pet Copilot');
+  tray=new Tray(icon); tray.setToolTip('Desk Pet Copilot');
   tray.on('click',openSettings);
   const menu=()=>[
     {label:'打开设置',click:openSettings},

@@ -1,4 +1,4 @@
-# Game Pet Copilot 独立版 2.0.0
+# Desk Pet Copilot 独立版 2.0.0
 
 《幸福工厂》游戏助理的 Windows 独立软件实现。与旧 DSH 插件并行，配置目录、进程和发布版本完全独立。
 

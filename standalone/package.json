@@ -1,6 +1,6 @@
 {
   "name": "game-pet-copilot",
-  "productName": "Game Pet Copilot",
+  "productName": "Desk Pet Copilot",
   "version": "2.0.0",
   "private": true,
   "description": "Standalone Windows game companion",
@@ -17,7 +17,7 @@
   },
   "build": {
     "appId": "com.creatercandy.gamepetcopilot",
-    "productName": "Game Pet Copilot",
+    "productName": "Desk Pet Copilot",
     "files": [
       "src/**/*",
       "ui/**/*",
@@ -54,10 +54,10 @@
       ]
     },
     "portable": {
-      "artifactName": "GamePetCopilot-${version}-portable.${ext}"
+      "artifactName": "DeskPetCopilot-${version}-portable.${ext}"
     },
     "zip": {
-      "artifactName": "GamePetCopilot-${version}.${ext}"
+      "artifactName": "DeskPetCopilot-${version}.${ext}"
     }
   }
 }
