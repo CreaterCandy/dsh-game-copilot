@@ -3,7 +3,7 @@
   "productName": "Desk Pet Copilot",
   "version": "2.0.0",
   "private": true,
-  "description": "Standalone Windows game companion",
+  "description": "Standalone Windows desktop companion pet",
   "main": "src/main.mjs",
   "type": "module",
   "scripts": {

@@ -1,5 +1,5 @@
 appId: com.creatercandy.gamepetcopilot
-productName: Game Pet Copilot
+productName: Desk Pet Copilot
 directories:
   output: dist
 files:
@@ -20,6 +20,6 @@ win:
     - portable
     - zip
 portable:
-  artifactName: GamePetCopilot-${version}-portable.${ext}
+  artifactName: DeskPetCopilot-${version}-portable.${ext}
 zip:
-  artifactName: GamePetCopilot-${version}.${ext}
+  artifactName: DeskPetCopilot-${version}.${ext}
