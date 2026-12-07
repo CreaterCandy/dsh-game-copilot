@@ -113,6 +113,9 @@ node scripts/verify-size.mjs
 powershell -ExecutionPolicy Bypass -File tools/pack.ps1
 ```
 
+> 打包配置里关掉了 `signAndEditExecutable`：本机非提升进程解压 `winCodeSign` 时会因无法创建符号链接而失败。
+> 产出为未签名版本，功能不受影响；Windows 首次运行可能提示“未知发布者”。
+
 看图链路端到端验收（会真连 DeepSeek，需要配置里已有 API Key）：
 
 ```bash

@@ -3,6 +3,7 @@
   "productName": "Desk Pet Copilot",
   "version": "2.0.0",
   "private": true,
+  "author": "CreaterCandy",
   "description": "Standalone Windows desktop companion pet",
   "main": "src/main.mjs",
   "type": "module",
@@ -18,6 +19,8 @@
   "build": {
     "appId": "com.creatercandy.gamepetcopilot",
     "productName": "Desk Pet Copilot",
+    "artifactName": "DeskPetCopilot-${version}.${ext}",
+    "electronDist": "node_modules/electron/dist",
     "files": [
       "src/**/*",
       "ui/**/*",
@@ -48,6 +51,7 @@
       }
     ],
     "win": {
+      "signAndEditExecutable": false,
       "target": [
         "portable",
         "zip"
@@ -55,9 +59,6 @@
     },
     "portable": {
       "artifactName": "DeskPetCopilot-${version}-portable.${ext}"
-    },
-    "zip": {
-      "artifactName": "DeskPetCopilot-${version}.${ext}"
     }
   }
 }

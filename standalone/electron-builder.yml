@@ -1,5 +1,7 @@
 appId: com.creatercandy.gamepetcopilot
 productName: Desk Pet Copilot
+artifactName: DeskPetCopilot-${version}.${ext}
+electronDist: node_modules/electron/dist
 directories:
   output: dist
 files:
@@ -16,10 +18,9 @@ extraResources:
     to: scripts
     filter: ['**/*.ps1']
 win:
+  signAndEditExecutable: false
   target:
     - portable
     - zip
 portable:
   artifactName: DeskPetCopilot-${version}-portable.${ext}
-zip:
-  artifactName: DeskPetCopilot-${version}.${ext}
